@@ -184,6 +184,44 @@ function emitAndBust(targetSchemaOrModule, ...args) {
   bustCache(targetSchema, ...cacheKeys);
 }
 
+// ── Credit Schema & Normalization Helpers ───────────────────────────────────
+const _ensuredCreditSchemas = new Set();
+function ensureCreditSchema(schemaOverride) {
+  const schema = schemaOverride || getSchema();
+  if (_ensuredCreditSchemas.has(schema)) return Promise.resolve();
+  return new Promise((resolve) => {
+    asyncLocalStorage.run(schema, () => {
+      const sql = db.pool
+        ? "ALTER TABLE credit_records ADD COLUMN IF NOT EXISTS served_by TEXT"
+        : "ALTER TABLE credit_records ADD COLUMN served_by TEXT";
+      db.run(sql, () => {
+        _ensuredCreditSchemas.add(schema);
+        resolve();
+      });
+    });
+  });
+}
+
+function extractFirstName(user, fallback = "Cashier") {
+  const raw = user && (user.name || user.username) ? String(user.name || user.username).trim() : "";
+  return raw ? raw.split(/\s+/)[0] : fallback;
+}
+
+async function resolveCanonicalBuyerName(q, rawName) {
+  const clean = String(rawName || "").trim();
+  if (!clean) return "Walk-in";
+  try {
+    const res = await q(
+      "SELECT buyer_name FROM credit_records WHERE LOWER(TRIM(buyer_name)) = LOWER(TRIM(?)) LIMIT 1",
+      [clean]
+    );
+    if (res && res.rows && res.rows.length > 0 && res.rows[0].buyer_name) {
+      return res.rows[0].buyer_name;
+    }
+  } catch (_) {}
+  return clean;
+}
+
 // ---- Rate Limiting (no external deps) ----
 const rateLimiters = {};
 function rateLimit(key, maxAttempts, windowMs) {
@@ -3702,6 +3740,10 @@ app.post("/api/checkout", authenticateToken, async (req, res) => {
     let paid = amount_paid !== undefined ? parseFloat(amount_paid) || 0 : total_amount;
     let payment_status = "PAID";
     const isCredit = (payment_method || "").toUpperCase() === "CREDIT";
+    const isAnyCredit = isCredit || (payment_method === "SPLIT" && split_second_method === "CREDIT" && split_second_amount > 0);
+    if (isAnyCredit) {
+      await ensureCreditSchema(currentSchema);
+    }
 
     if (payment_method === "COD") {
       paid = 0;
@@ -3869,16 +3911,18 @@ app.post("/api/checkout", authenticateToken, async (req, res) => {
         const pos_order_id = (orderResult.rows && orderResult.rows[0] && orderResult.rows[0].id) || orderResult.lastID;
         const assignedInvoiceNumber = (orderResult.rows && orderResult.rows[0] && orderResult.rows[0].invoice_number) || invoice_number;
 
+        const cashierName = req.user ? (req.user.name || req.user.username || "Cashier") : "Cashier";
+        const servedByLabel = effectiveServedBy || extractFirstName(req.user, "Cashier");
+
         if (payment_method === "SPLIT" && split_second_method === "CREDIT" && split_second_amount > 0) {
+          const canonicalBuyer = await resolveCanonicalBuyerName(q, buyer_name || "Customer");
           await q(
-            "INSERT INTO credit_records (buyer_name, buyer_phone, pos_order_id, total_amount, amount_paid, balance) VALUES (?, ?, ?, ?, ?, ?)",
-            [buyer_name || "Customer", buyer_phone || "", pos_order_id, total_amount, split_cash_amount, split_second_amount]
+            "INSERT INTO credit_records (buyer_name, buyer_phone, pos_order_id, total_amount, amount_paid, balance, served_by) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [canonicalBuyer, buyer_phone || "", pos_order_id, total_amount, split_cash_amount, split_second_amount, servedByLabel]
           );
         }
 
         // Stock deductions (skip for Made-To-Order items where track_stock = 0)
-        const cashierName = req.user ? (req.user.name || req.user.username || "Cashier") : "Cashier";
-        const servedByLabel = effectiveServedBy || cashierName;
         for (const item of items) {
           const pid = item.id || item.product_id;
           if (!pid) continue;
@@ -3929,9 +3973,10 @@ app.post("/api/checkout", authenticateToken, async (req, res) => {
         if (isCredit) {
           const creditDeposit = Math.min(paid, total_amount);
           const balance = Math.max(0, total_amount - creditDeposit);
+          const canonicalBuyer = await resolveCanonicalBuyerName(q, buyer_name || "Walk-in");
           await q(
-            "INSERT INTO credit_records (buyer_name, buyer_phone, pos_order_id, total_amount, amount_paid, balance, promised_date) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            [buyer_name || "Walk-in", buyer_phone || "", pos_order_id, total_amount, creditDeposit, balance, req.body.promised_date || null]
+            "INSERT INTO credit_records (buyer_name, buyer_phone, pos_order_id, total_amount, amount_paid, balance, promised_date, served_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [canonicalBuyer, buyer_phone || "", pos_order_id, total_amount, creditDeposit, balance, req.body.promised_date || null, servedByLabel]
           );
         }
 
@@ -3972,7 +4017,7 @@ app.post("/api/checkout", authenticateToken, async (req, res) => {
       emitAndBust(currentSchema, "transactions", "finance_summary");
       emitAndBust(currentSchema, "products", "products");
       emitToTenant(currentSchema, "db_updated", { module: "pos" });
-      if (isCredit) {
+      if (isAnyCredit) {
         emitAndBust(currentSchema, "credits", "credits");
         emitToTenant(currentSchema, "db_updated", { module: "credits" });
       }
@@ -4822,15 +4867,33 @@ app.get("/api/reports/cashier-shifts", authenticateToken, (req, res) => {
   });
 });
 
-app.get("/api/credits", authenticateToken, (req, res) => {
+app.get("/api/credits", authenticateToken, async (req, res) => {
   const schema = req.tenantSchema || getSchema();
+  await ensureCreditSchema(schema);
   asyncLocalStorage.run(schema, () => {
     db.all(
       `
-          SELECT c.*, p.order_date
+          SELECT c.*,
+                 p.order_date,
+                 p.invoice_number,
+                 COALESCE(
+                   NULLIF(TRIM(c.served_by), ''),
+                   NULLIF(TRIM(p.served_by), ''),
+                   ew.first_name,
+                   ec.first_name,
+                   'Cashier'
+                 ) AS served_by
           FROM credit_records c
           LEFT JOIN pos_orders p ON c.pos_order_id = p.id
-          ORDER BY c.created_at DESC
+          LEFT JOIN employees ew ON p.waiter_id = ew.id
+          LEFT JOIN employees ec ON p.cashier_id = ec.id
+          WHERE LOWER(TRIM(COALESCE(c.buyer_name, ''))) IN (
+            SELECT LOWER(TRIM(COALESCE(buyer_name, '')))
+            FROM credit_records
+            GROUP BY LOWER(TRIM(COALESCE(buyer_name, '')))
+            HAVING COALESCE(SUM(balance), 0) > 0.01
+          )
+          ORDER BY c.created_at DESC, c.id DESC
       `,
       [],
       (err, rows) => {
@@ -4842,7 +4905,8 @@ app.get("/api/credits", authenticateToken, (req, res) => {
 });
 
 // Record a standalone credit payment (no new order)
-app.post("/api/credits/pay", authenticateToken, (req, res) => {
+app.post("/api/credits/pay", authenticateToken, async (req, res) => {
+  const schema = req.tenantSchema || getSchema();
   const { buyer_name, amount_paid, note } = req.body;
   if (!buyer_name || !amount_paid || Number(amount_paid) <= 0) {
     return res
@@ -4850,119 +4914,163 @@ app.post("/api/credits/pay", authenticateToken, (req, res) => {
       .json({ error: "Buyer name and a valid payment amount are required." });
   }
   const paid = Number(amount_paid);
+  await ensureCreditSchema(schema);
 
-  // First check total outstanding balance for this buyer
-  db.get(
-    "SELECT SUM(balance) as total_balance FROM credit_records WHERE buyer_name = ?",
-    [buyer_name],
-    (err, row) => {
-      if (err) return res.status(500).json({ error: err.message });
-      const totalBalance = row ? Number(row.total_balance || 0) : 0;
-      if (paid > totalBalance) {
-        return res
-          .status(400)
-          .json({
-            error: `Payment of UGX ${paid.toLocaleString()} exceeds outstanding balance of UGX ${totalBalance.toLocaleString()}.`,
-          });
-      }
+  return asyncLocalStorage.run(schema, async () => {
+    try {
+      const collectorFirstName = extractFirstName(req.user, "Staff");
+      let outcome = null;
 
-      // Insert a payment record (negative balance entry) using pos_order_id = 0 as payment
-      db.run(
-        `INSERT INTO credit_records (buyer_name, pos_order_id, total_amount, amount_paid, balance, created_at)
-                 VALUES (?, 0, 0, ?, ?, datetime('now'))`,
-        [buyer_name, paid, -paid],
-        function (err) {
-          if (err) return res.status(500).json({ error: err.message });
+      await db.withTransaction(async (q) => {
+        const balRes = await q(
+          "SELECT COALESCE(SUM(balance), 0) AS total_balance, MIN(buyer_name) AS canonical_name FROM credit_records WHERE LOWER(TRIM(buyer_name)) = LOWER(TRIM(?))",
+          [buyer_name]
+        );
+        const row = balRes.rows && balRes.rows[0] ? balRes.rows[0] : null;
+        const totalBalance = row ? Number(row.total_balance || 0) : 0;
+        const creditorName = (row && row.canonical_name) ? String(row.canonical_name).trim() : String(buyer_name || "Creditor").trim();
 
-          // Also log as INCOME in the transactions ledger
-          const creditorName = String(buyer_name || "Creditor").trim();
-          const cleanNote = note && String(note).trim() ? String(note).trim() : "";
-          let description = `Credit payment: ${creditorName} paid`;
-          if (cleanNote) {
-            if (cleanNote.toLowerCase().includes(creditorName.toLowerCase()) && cleanNote.toLowerCase().includes("paid")) {
-              description = `Credit payment: ${cleanNote}`;
-            } else {
-              description = `Credit payment: ${creditorName} paid - ${cleanNote}`;
-            }
+        if (totalBalance <= 0.01) {
+          const err = new Error(`No outstanding credit balance found for ${creditorName}.`);
+          err.statusCode = 400;
+          throw err;
+        }
+        if (paid > totalBalance + 0.01) {
+          const err = new Error(`Payment of UGX ${paid.toLocaleString()} exceeds outstanding balance of UGX ${Math.round(totalBalance).toLocaleString()}.`);
+          err.statusCode = 400;
+          throw err;
+        }
+
+        const remainingBalance = Math.max(0, totalBalance - paid);
+        const cleanNote = note && String(note).trim() ? String(note).trim() : "";
+        let description = `Credit payment: ${creditorName} paid`;
+        if (cleanNote) {
+          if (cleanNote.toLowerCase().includes(creditorName.toLowerCase()) && cleanNote.toLowerCase().includes("paid")) {
+            description = `Credit payment: ${cleanNote}`;
+          } else {
+            description = `Credit payment: ${creditorName} paid - ${cleanNote}`;
           }
-          db.run(
-            `INSERT INTO transactions (amount, type, description, recorded_by, transaction_date)
-                         VALUES (?, 'INCOME', ?, ?, datetime('now'))`,
-            [paid, description, req.user.id],
-            (err2) => {
-              if (err2)
-                console.warn(
-                  "[PAYMENT] Failed to log income transaction:",
-                  err2.message,
-                );
-              const schema = req.tenantSchema || getSchema();
-              emitAndBust(schema, "transactions", "finance_summary");
-              emitAndBust(schema, "credits", "credits");
-              res.json({
-                success: true,
-                message: `Payment of UGX ${paid.toLocaleString()} recorded for ${buyer_name}.`,
-              });
-            },
+        }
+
+        // Always log payment as INCOME in transactions ledger
+        await q(
+          `INSERT INTO transactions (amount, type, description, recorded_by, transaction_date, payment_status)
+           VALUES (?, 'INCOME', ?, ?, ?, 'PAID')`,
+          [paid, description, req.user.id, new Date().toISOString()]
+        );
+
+        if (remainingBalance <= 0.01) {
+          // Credit cleared -> remove creditor completely from credit_records / creditor list
+          await q(
+            "DELETE FROM credit_records WHERE LOWER(TRIM(buyer_name)) = LOWER(TRIM(?))",
+            [creditorName]
           );
-        },
-      );
-    },
-  );
+          outcome = {
+            cleared: true,
+            remaining_balance: 0,
+            creditorName,
+          };
+        } else {
+          // Partial payment -> keep creditor active and record payment entry with collector name
+          await q(
+            `INSERT INTO credit_records (buyer_name, pos_order_id, total_amount, amount_paid, balance, served_by, created_at)
+             VALUES (?, 0, 0, ?, ?, ?, ?)`,
+            [creditorName, paid, -paid, collectorFirstName, new Date().toISOString()]
+          );
+          outcome = {
+            cleared: false,
+            remaining_balance: Math.round(remainingBalance),
+            creditorName,
+          };
+        }
+      }, 3, schema);
+
+      emitAndBust(schema, "transactions", "finance_summary");
+      emitAndBust(schema, "credits", "credits");
+      emitToTenant(schema, "db_updated", { module: "credits" });
+
+      res.json({
+        success: true,
+        cleared: outcome.cleared,
+        remaining_balance: outcome.remaining_balance,
+        message: outcome.cleared
+          ? `Credit cleared! ${outcome.creditorName} paid UGX ${paid.toLocaleString()} and was removed from the creditor list.`
+          : `Payment of UGX ${paid.toLocaleString()} recorded for ${outcome.creditorName}. Remaining: UGX ${outcome.remaining_balance.toLocaleString()}.`,
+      });
+    } catch (err) {
+      const code = err.statusCode || 500;
+      if (code >= 500) console.error("[CREDIT PAY ERROR]", err.message);
+      res.status(code).json({ error: err.message });
+    }
+  });
 });
 
 // Delete an entire credit account (all credit records for a customer)
 app.delete("/api/credits/account/:buyer_name", authenticateToken, (req, res) => {
+  const schema = req.tenantSchema || getSchema();
   const buyer_name = decodeURIComponent(req.params.buyer_name || "").trim();
   if (!buyer_name) {
     return res.status(400).json({ error: "Buyer name is required." });
   }
 
-  db.run("DELETE FROM credit_records WHERE buyer_name = ?", [buyer_name], function (err) {
-    if (err) return res.status(500).json({ error: err.message });
-    emitAndBust("credits", "credits");
-    res.json({ success: true, message: `Credit account for "${buyer_name}" has been deleted.` });
+  asyncLocalStorage.run(schema, () => {
+    db.run("DELETE FROM credit_records WHERE LOWER(TRIM(buyer_name)) = LOWER(TRIM(?))", [buyer_name], function (err) {
+      if (err) return res.status(500).json({ error: err.message });
+      emitAndBust(schema, "credits", "credits");
+      emitToTenant(schema, "db_updated", { module: "credits" });
+      res.json({ success: true, message: `Credit account for "${buyer_name}" has been deleted.` });
+    });
   });
 });
 
 app.delete("/api/credits/account", authenticateToken, (req, res) => {
+  const schema = req.tenantSchema || getSchema();
   const buyer_name = (req.body && req.body.buyer_name ? String(req.body.buyer_name) : "").trim();
   if (!buyer_name) {
     return res.status(400).json({ error: "Buyer name is required." });
   }
 
-  db.run("DELETE FROM credit_records WHERE buyer_name = ?", [buyer_name], function (err) {
-    if (err) return res.status(500).json({ error: err.message });
-    emitAndBust("credits", "credits");
-    res.json({ success: true, message: `Credit account for "${buyer_name}" has been deleted.` });
+  asyncLocalStorage.run(schema, () => {
+    db.run("DELETE FROM credit_records WHERE LOWER(TRIM(buyer_name)) = LOWER(TRIM(?))", [buyer_name], function (err) {
+      if (err) return res.status(500).json({ error: err.message });
+      emitAndBust(schema, "credits", "credits");
+      emitToTenant(schema, "db_updated", { module: "credits" });
+      res.json({ success: true, message: `Credit account for "${buyer_name}" has been deleted.` });
+    });
   });
 });
 
 // Delete an individual credit record by ID
 app.delete("/api/credits/:id", authenticateToken, (req, res) => {
+  const schema = req.tenantSchema || getSchema();
   const creditId = req.params.id;
-  db.run("DELETE FROM credit_records WHERE id = ?", [creditId], function (err) {
-    if (err) return res.status(500).json({ error: err.message });
-    emitAndBust("credits", "credits");
-    res.json({ success: true, message: "Credit record deleted." });
+  asyncLocalStorage.run(schema, () => {
+    db.run("DELETE FROM credit_records WHERE id = ?", [creditId], function (err) {
+      if (err) return res.status(500).json({ error: err.message });
+      emitAndBust(schema, "credits", "credits");
+      emitToTenant(schema, "db_updated", { module: "credits" });
+      res.json({ success: true, message: "Credit record deleted." });
+    });
   });
 });
 
 // FIX: Wrap in ALS context so the correct tenant schema is used for credit clients list.
-app.get("/api/buyers", authenticateToken, (req, res) => {
-  // Return one row per distinct credit client, with their latest phone number
-  // and outstanding balance, so the POS can pre-fill phone and show debt context.
+app.get("/api/buyers", authenticateToken, async (req, res) => {
+  // Return active creditors (outstanding balance > 0) with latest phone and balance
   const schema = req.tenantSchema || getSchema();
+  await ensureCreditSchema(schema);
   asyncLocalStorage.run(schema, () => {
     db.all(
       `
           SELECT
-            buyer_name                          AS name,
+            MIN(buyer_name)                     AS name,
             MAX(buyer_phone)                    AS phone,
             COALESCE(SUM(balance), 0)           AS outstanding_balance
           FROM credit_records
-          WHERE buyer_name IS NOT NULL AND buyer_name != ''
-          GROUP BY buyer_name
-          ORDER BY buyer_name ASC
+          WHERE buyer_name IS NOT NULL AND TRIM(buyer_name) != ''
+          GROUP BY LOWER(TRIM(buyer_name))
+          HAVING COALESCE(SUM(balance), 0) > 0.01
+          ORDER BY MIN(buyer_name) ASC
       `,
       [],
       (err, rows) => {
@@ -7380,6 +7488,9 @@ app.post("/api/pos_orders/:id/cod-received", authenticateToken, async (req, res)
       const splitSecondAmount = paymentMethod === "SPLIT" ? (parseFloat(req.body.split_second_amount) || 0) : 0;
       const splitSecondMethod = paymentMethod === "SPLIT" ? String(req.body.split_second_method || "MOBILE MONEY").toUpperCase() : "";
       const isCredit = paymentMethod === "CREDIT" || (paymentMethod === "SPLIT" && splitSecondMethod === "CREDIT");
+      if (isCredit) {
+        await ensureCreditSchema(currentSchema);
+      }
       const amountPaid = req.body && req.body.amount_paid !== undefined ? parseFloat(req.body.amount_paid) || 0 : null;
       const buyerNameInput = req.body && req.body.buyer_name ? String(req.body.buyer_name).trim() : null;
       const buyerPhoneInput = req.body && req.body.buyer_phone ? String(req.body.buyer_phone).trim() : null;
@@ -7389,7 +7500,13 @@ app.post("/api/pos_orders/:id/cod-received", authenticateToken, async (req, res)
 
       await db.withTransaction(async (q) => {
         const rowRes = await q(
-          "SELECT id as pos_order_id, transaction_id, total_amount, buyer_name, buyer_phone, served_by, invoice_number FROM pos_orders WHERE id = ?",
+          `SELECT p.id as pos_order_id, p.transaction_id, p.total_amount, p.buyer_name, p.buyer_phone,
+                  COALESCE(NULLIF(TRIM(p.served_by), ''), ew.first_name, ec.first_name) AS served_by,
+                  p.invoice_number
+           FROM pos_orders p
+           LEFT JOIN employees ew ON p.waiter_id = ew.id
+           LEFT JOIN employees ec ON p.cashier_id = ec.id
+           WHERE p.id = ?`,
           [req.params.id]
         );
         if (!rowRes.rows || rowRes.rows.length === 0) {
@@ -7465,9 +7582,11 @@ app.post("/api/pos_orders/:id/cod-received", authenticateToken, async (req, res)
           const balance = paymentMethod === "SPLIT"
             ? splitSecondAmount
             : Math.max(0, totalAmt - effectivePaid);
+          const canonicalBuyer = await resolveCanonicalBuyerName(q, effBuyerName);
+          const creditServedBy = (row.served_by && String(row.served_by).trim()) || extractFirstName(req.user, "Cashier");
           await q(
-            "INSERT INTO credit_records (buyer_name, buyer_phone, pos_order_id, total_amount, amount_paid, balance) VALUES (?, ?, ?, ?, ?, ?)",
-            [effBuyerName, effBuyerPhone, row.pos_order_id, totalAmt, effectivePaid, balance]
+            "INSERT INTO credit_records (buyer_name, buyer_phone, pos_order_id, total_amount, amount_paid, balance, served_by) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [canonicalBuyer, effBuyerPhone, row.pos_order_id, totalAmt, effectivePaid, balance, creditServedBy]
           );
         }
         
@@ -7740,6 +7859,9 @@ app.post("/api/pos/batch-sync", authenticateToken, async (req, res) => {
       const cashier_id = req.user.id;
       const paid = amount_paid !== undefined ? amount_paid : total_amount;
       const isCredit = (payment_method || "").toUpperCase() === "CREDIT";
+      if (isCredit) {
+        await ensureCreditSchema(currentSchema);
+      }
       const effectivePaymentMethod =
         payment_method === "INVOICE" ? "COD" : payment_method;
       const payment_status =
@@ -7750,6 +7872,9 @@ app.post("/api/pos/batch-sync", authenticateToken, async (req, res) => {
       const txAmount = (payment_status === "PENDING" || isCredit) ? total_amount : paid;
       const description = `POS Sale - Offline Sync (${payment_method})`;
       const now = new Date().toISOString();
+      const offlineBuyerName = payload.buyer_name ? String(payload.buyer_name).trim() : "Walk-in";
+      const offlineBuyerPhone = payload.buyer_phone ? String(payload.buyer_phone).trim() : "";
+      const offlineServedBy = (payload.served_by ? String(payload.served_by).trim().split(/\s+/)[0] : "") || extractFirstName(req.user, "Cashier");
 
       let success = false;
       try {
@@ -7762,10 +7887,20 @@ app.post("/api/pos/batch-sync", authenticateToken, async (req, res) => {
           const transaction_id = txRes.lastID;
 
           const orderRes = await q(
-            "INSERT INTO pos_orders (cashier_id, total_amount, transaction_id, payment_method, amount_paid, client_uuid, order_date) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            [cashier_id, total_amount, transaction_id, effectivePaymentMethod, paid, client_uuid, now]
+            "INSERT INTO pos_orders (cashier_id, total_amount, transaction_id, payment_method, amount_paid, buyer_name, buyer_phone, served_by, client_uuid, order_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [cashier_id, total_amount, transaction_id, effectivePaymentMethod, paid, offlineBuyerName, offlineBuyerPhone, offlineServedBy, client_uuid, now]
           );
           pos_order_id = orderRes.lastID;
+
+          if (isCredit) {
+            const creditDeposit = Math.min(Number(paid) || 0, Number(total_amount) || 0);
+            const balance = Math.max(0, (Number(total_amount) || 0) - creditDeposit);
+            const canonicalBuyer = await resolveCanonicalBuyerName(q, offlineBuyerName);
+            await q(
+              "INSERT INTO credit_records (buyer_name, buyer_phone, pos_order_id, total_amount, amount_paid, balance, served_by) VALUES (?, ?, ?, ?, ?, ?, ?)",
+              [canonicalBuyer, offlineBuyerPhone, pos_order_id, total_amount, creditDeposit, balance, offlineServedBy]
+            );
+          }
 
           for (const item of items) {
             const pRes = await q("SELECT id, track_stock, stock FROM products WHERE id = ?", [item.id]);
@@ -7792,6 +7927,10 @@ app.post("/api/pos/batch-sync", authenticateToken, async (req, res) => {
         emitAndBust(currentSchema, "products", "products");
         emitAndBust(currentSchema, "transactions", "finance_summary");
         emitToTenant(currentSchema, "db_updated", { module: "pos" });
+        if (isCredit) {
+          emitAndBust(currentSchema, "credits", "credits");
+          emitToTenant(currentSchema, "db_updated", { module: "credits" });
+        }
         success = true;
       } catch (syncErr) {
         console.error("[BATCH-SYNC] Failed to sync tx:", client_uuid, syncErr.message);

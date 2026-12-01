@@ -39,7 +39,7 @@ if (process.env.DATABASE_URL) {
 }
 
 let db;
-const CURRENT_VERSION = 152;
+const CURRENT_VERSION = 153;
 
 if (config.dbType === 'postgres') {
     const poolConfig = {
@@ -862,6 +862,7 @@ const schema = [
     `CREATE TABLE IF NOT EXISTS credit_records (
         id SERIAL PRIMARY KEY, buyer_name TEXT, buyer_phone TEXT, pos_order_id INTEGER,
         total_amount REAL, amount_paid REAL, balance REAL, promised_date TEXT,
+        served_by TEXT,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )`,
     `CREATE TABLE IF NOT EXISTS deliveries (
@@ -1971,6 +1972,31 @@ function runMigrations(fromVersion) {
             console.log('Migration to v152 complete (SQLite: sequence not needed).');
         });
     }
+
+    if (fromVersion < 153) {
+        // v153: Add served_by to credit_records so every credit order tracks who made/served it
+        const alterCreditServedBy = config.dbType === 'postgres'
+            ? "ALTER TABLE credit_records ADD COLUMN IF NOT EXISTS served_by TEXT"
+            : "ALTER TABLE credit_records ADD COLUMN served_by TEXT";
+        db.run(alterCreditServedBy, () => {
+            db.run(`
+                UPDATE credit_records
+                SET served_by = (
+                    SELECT COALESCE(NULLIF(TRIM(p.served_by), ''), ew.first_name, ec.first_name)
+                    FROM pos_orders p
+                    LEFT JOIN employees ew ON p.waiter_id = ew.id
+                    LEFT JOIN employees ec ON p.cashier_id = ec.id
+                    WHERE p.id = credit_records.pos_order_id
+                )
+                WHERE (served_by IS NULL OR TRIM(served_by) = '')
+                  AND pos_order_id > 0
+            `, () => {
+                db.run('INSERT OR REPLACE INTO system_info (key, value) VALUES (?, ?)', ['version', '153'], () => {
+                    console.log('Migration to v153 complete: Added served_by to credit_records.');
+                });
+            });
+        });
+    }
 }
 
 initDb();
@@ -2139,7 +2165,20 @@ if (config.dbType === 'postgres') {
                             await sc_client.query(
                                 `CREATE INDEX IF NOT EXISTS idx_transactions_receipt_no ON transactions(receipt_no)`
                             ).catch(() => { });
-                            console.log(`[SAFETY PATCH] Schema "${sc}" — low_stock_threshold, stock_movements, invoice_number, discount_amount, client_uuid, receipt_no & shifts schema OK.`);
+                            // Ensure served_by exists on credit_records & backfill from pos_orders
+                            await sc_client.query(
+                                `ALTER TABLE credit_records ADD COLUMN IF NOT EXISTS served_by TEXT`
+                            ).catch(() => { });
+                            await sc_client.query(`
+                                UPDATE credit_records c
+                                SET served_by = COALESCE(NULLIF(TRIM(p.served_by), ''), ew.first_name, ec.first_name)
+                                FROM pos_orders p
+                                LEFT JOIN employees ew ON p.waiter_id = ew.id
+                                LEFT JOIN employees ec ON p.cashier_id = ec.id
+                                WHERE c.pos_order_id = p.id
+                                  AND (c.served_by IS NULL OR TRIM(c.served_by) = '')
+                            `).catch(() => { });
+                            console.log(`[SAFETY PATCH] Schema "${sc}" — low_stock_threshold, stock_movements, invoice_number, discount_amount, client_uuid, receipt_no, credit_records.served_by & shifts schema OK.`);
                         } catch (patchErr) {
                             if (!patchErr.message.includes('already exists') && !patchErr.message.includes('duplicate column')) {
                                 console.error(`[SAFETY PATCH] ${sc}:`, patchErr.message);

@@ -56,7 +56,9 @@ const NO_CACHE_PATTERNS = [
     'cashier_shifts',
     '/products',
     '/reports/products-sold',
-    '/categories'
+    '/categories',
+    '/credits',
+    '/buyers'
 ];
 
 function shouldNeverCache(url) {

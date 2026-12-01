@@ -434,6 +434,11 @@ document.addEventListener("DOMContentLoaded", () => {
   loadBusinessConfig();
   loadSystemStatus();
   checkDataLossWarning();
+  setTimeout(() => {
+    if (typeof checkCreditorReminderBanner === "function") {
+      checkCreditorReminderBanner();
+    }
+  }, 650);
 
   // Start clock manually since loadDashboard is removed
   startLiveClock();
@@ -2219,9 +2224,13 @@ function initSockets() {
       if (window.OfflineDB && typeof window.OfflineDB.bustCache === "function") {
         window.OfflineDB.bustCache("/credits").catch(() => {});
         window.OfflineDB.bustCache("/api/credits").catch(() => {});
+        window.OfflineDB.bustCache("/buyers").catch(() => {});
+        window.OfflineDB.bustCache("/api/buyers").catch(() => {});
       }
       if (typeof loadCredits === "function") {
         loadCredits();
+      } else if (typeof checkCreditorReminderBanner === "function") {
+        checkCreditorReminderBanner(null, true);
       }
     }
   });
@@ -2903,8 +2912,8 @@ async function fetchAuth(url, options = {}) {
         { pattern: "/pos/cash-in",    busts: ["/api/transactions", "/api/finance"] },
         { pattern: "/cash-in",        busts: ["/api/transactions", "/api/finance"] },
         { pattern: "/transactions",   busts: ["/api/transactions", "/api/finance", "/api/deliveries", "/api/pos_orders", "/api/customer-invoices"] },
-        { pattern: "/pos_orders",     busts: ["/api/pos_orders", "/api/transactions", "/api/deliveries", "/api/reports/products-sold", "/reports/products-sold"] },
-        { pattern: "/checkout",       busts: ["/api/products", "/api/reports/products-sold", "/reports/products-sold", "/api/pos_orders", "/api/transactions", "/api/deliveries"] },
+        { pattern: "/pos_orders",     busts: ["/api/pos_orders", "/api/transactions", "/api/deliveries", "/api/reports/products-sold", "/reports/products-sold", "/api/credits", "/api/buyers"] },
+        { pattern: "/checkout",       busts: ["/api/products", "/api/reports/products-sold", "/reports/products-sold", "/api/pos_orders", "/api/transactions", "/api/deliveries", "/api/credits", "/api/buyers"] },
         { pattern: "/attendance",     busts: ["/api/attendance"] },
         { pattern: "/shift",          busts: ["/api/shifts", "/api/shift-assignments", "/api/pos/current-shift", "/pos/current-shift"] },
         { pattern: "/pos/start-shift", busts: ["/api/pos/current-shift", "/pos/current-shift"] },
@@ -2913,7 +2922,7 @@ async function fetchAuth(url, options = {}) {
         { pattern: "/notes",          busts: ["/api/notes"] },
         { pattern: "/messages",       busts: ["/api/messages"] },
         { pattern: "/calendar",       busts: ["/api/calendar"] },
-        { pattern: "/credits",        busts: ["/api/credits"] },
+        { pattern: "/credits",        busts: ["/api/credits", "/api/buyers"] },
         { pattern: "/deliveries",     busts: ["/api/deliveries"] },
         { pattern: "/settings",       busts: ["/api/settings"] },
         { pattern: "/buyers",         busts: ["/api/buyers"] },
@@ -4657,8 +4666,11 @@ function closePaymentPanel() {
   // Hide the credit-client picker so it doesn't show on next panel open
   const _picker  = document.getElementById("credit-client-picker");
   const _newForm = document.getElementById("new-credit-client-form");
+  const _btnChangeCred = document.getElementById("btn-change-creditor");
   if (_picker)  _picker.style.display  = "none";
   if (_newForm) _newForm.style.display = "none";
+  if (_btnChangeCred) _btnChangeCred.style.display = "none";
+  window._lastSplitSecondMethod = null;
 
   // Always reset payment method back to Cash when payment panel closes
   const payMethodSelect = document.getElementById("payment-method-select");
@@ -4712,9 +4724,21 @@ window.updateSplitBalance = function () {
   if (typeof updateChange === "function") updateChange();
 
   const secMethod = secSelect ? secSelect.value : "MOBILE MONEY";
+  const prevSecMethod = window._lastSplitSecondMethod;
+  window._lastSplitSecondMethod = secMethod;
+
   if (secMethod === "CREDIT") {
     if (buyerContainer) buyerContainer.style.display = "block";
+    if (prevSecMethod !== "CREDIT" && typeof openCreditClientPicker === "function") {
+      openCreditClientPicker();
+    }
   } else {
+    const picker = document.getElementById("credit-client-picker");
+    const newForm = document.getElementById("new-credit-client-form");
+    const btnChangeCred = document.getElementById("btn-change-creditor");
+    if (picker) picker.style.display = "none";
+    if (newForm) newForm.style.display = "none";
+    if (btnChangeCred) btnChangeCred.style.display = "none";
     const deliveryChk = document.getElementById("send-to-transport-chk");
     if (!deliveryChk || !deliveryChk.checked) {
       if (buyerContainer) buyerContainer.style.display = "none";
@@ -4732,6 +4756,7 @@ window.handlePaymentMethodChange = async function () {
   const splitContainer = document.getElementById("split-payment-container");
 
   if (method === "SPLIT") {
+    window._lastSplitSecondMethod = null;
     if (splitContainer) splitContainer.style.display = "block";
     if (payAmountInput) payAmountInput.removeAttribute("readonly");
     const payLabel = document.getElementById("pay-amount-label") || (payAmountInput ? payAmountInput.previousElementSibling : null);
@@ -4740,6 +4765,7 @@ window.handlePaymentMethodChange = async function () {
       window.updateSplitBalance();
     }
   } else {
+    window._lastSplitSecondMethod = null;
     if (splitContainer) splitContainer.style.display = "none";
   }
 
@@ -4774,17 +4800,19 @@ window.handlePaymentMethodChange = async function () {
     if (typeof updateChange === "function") updateChange();
     // Show the credit client picker instead of the plain text input
     await openCreditClientPicker();
-  } else {
+  } else if (method !== "SPLIT") {
     if (payAmountInput) payAmountInput.removeAttribute("readonly");
     const payLabel = document.getElementById("pay-amount-label") || (payAmountInput ? payAmountInput.previousElementSibling : null);
     if (payLabel) payLabel.textContent = "Amount Paid";
     if (buyerContainer) buyerContainer.style.display = "none";
+    const btnChangeCred = document.getElementById("btn-change-creditor");
+    if (btnChangeCred) btnChangeCred.style.display = "none";
     if (typeof updateChange === "function") updateChange();
   }
 
   if (method === "CREDIT" || method === "COD") {
     try {
-      const res = await fetchAuth(`${API_URL}/buyers`);
+      const res = await fetchAuth(`${API_URL}/buyers?force_refresh=1&_t=${Date.now()}`);
       if (res.ok) {
         const data = await res.json();
         // Populate the legacy datalist for COD / fallback
@@ -4810,21 +4838,21 @@ let _isConfirmingPayment = false;
 
 // ─── Credit Client Picker ──────────────────────────────────────────────────
 // When CREDIT is selected as payment method, instead of a plain text input
-// we show a scrollable list of known credit clients (from credit_records) so
+// we show a scrollable list of active creditors (from credit_records) so
 // cashiers always pick from the canonical list and duplicates are prevented.
-// A "+ New Client" button reveals the plain text fields for truly new clients.
+// A "+ Add New Creditor" button reveals the plain text fields for truly new clients.
 
 /** Global cache populated by /api/buyers when CREDIT is chosen */
 window._creditClients = window._creditClients || [];
 
 /**
- * Open the credit-client picker panel, fetch fresh data if needed,
- * then render the list.  Called when CREDIT is chosen as payment method.
+ * Open the credit-client picker panel, fetch fresh data,
+ * then render the list. Called when CREDIT (or Split + CREDIT) is chosen.
  */
 async function openCreditClientPicker() {
-  // Fetch latest list (always fresh so we don't show stale data)
+  // Fetch latest list (always fresh so we never show stale or cleared creditors)
   try {
-    const res = await fetchAuth(`${API_URL}/buyers`);
+    const res = await fetchAuth(`${API_URL}/buyers?force_refresh=1&_t=${Date.now()}`);
     if (res.ok) {
       const data = await res.json();
       window._creditClients = Array.isArray(data.clients) ? data.clients : [];
@@ -4851,8 +4879,10 @@ async function openCreditClientPicker() {
 function showCreditClientPicker() {
   const picker  = document.getElementById("credit-client-picker");
   const newForm = document.getElementById("new-credit-client-form");
+  const btnChangeCred = document.getElementById("btn-change-creditor");
   if (picker)  picker.style.display  = "block";
   if (newForm) newForm.style.display = "none";
+  if (btnChangeCred) btnChangeCred.style.display = "none";
 
   // Clear shared name/phone in case we're coming back from new-form
   const nameInput  = document.getElementById("buyer-name-input");
@@ -4860,19 +4890,22 @@ function showCreditClientPicker() {
   if (nameInput)  nameInput.value  = "";
   if (phoneInput) phoneInput.value = "";
 
-  // Re-render the list with all clients
+  // Re-render the list with all active creditors
   renderCreditClientList(window._creditClients || []);
   // Clear search box
   const search = document.getElementById("credit-client-search");
   if (search) search.value = "";
 }
+window.showCreditClientPicker = showCreditClientPicker;
 
 /** Show the new-client form (hide the picker list) */
 window.showNewCreditClientForm = function () {
   const picker  = document.getElementById("credit-client-picker");
   const newForm = document.getElementById("new-credit-client-form");
+  const btnChangeCred = document.getElementById("btn-change-creditor");
   if (picker)  picker.style.display  = "none";
   if (newForm) newForm.style.display = "block";
+  if (btnChangeCred) btnChangeCred.style.display = "inline-block";
   // Clear inputs so cashier types a fresh name
   const nameInput  = document.getElementById("buyer-name-input");
   const phoneInput = document.getElementById("buyer-phone-input");
@@ -4945,11 +4978,13 @@ window.selectCreditClient = function (name, phone) {
   if (nameInput)  nameInput.value  = name;
   if (phoneInput) phoneInput.value = phone || "";
 
-  // Hide picker, hide new-form (shared inputs are now visible below)
+  // Hide picker, hide new-form (shared inputs are now visible below with Change button)
   const picker  = document.getElementById("credit-client-picker");
   const newForm = document.getElementById("new-credit-client-form");
+  const btnChangeCred = document.getElementById("btn-change-creditor");
   if (picker)  picker.style.display  = "none";
   if (newForm) newForm.style.display = "none";
+  if (btnChangeCred) btnChangeCred.style.display = "inline-block";
 
   // Brief visual feedback on the name input
   if (nameInput) {
@@ -5020,8 +5055,8 @@ async function confirmPayment() {
     }
     splitSec = Math.max(0, Math.round(total) - splitCash);
     splitSecMethod = document.getElementById("split-second-method")?.value || "MOBILE MONEY";
-    if (splitSecMethod === "CREDIT" && !buyerName) {
-      alert("Please enter Customer / Buyer Name for the remaining Credit balance.");
+    if (splitSecMethod === "CREDIT" && (!buyerName || buyerName.toLowerCase() === "walk-in")) {
+      alert("Please pick or enter a Creditor Name for the remaining Credit balance.");
       return;
     }
   } else if (paymentMethod === "CREDIT") {
@@ -5029,8 +5064,8 @@ async function confirmPayment() {
       alert("For credit, amount paid cannot exceed the total amount.");
       return;
     }
-    if (!buyerName) {
-      alert("Please enter a Buyer Name for Credit transactions.");
+    if (!buyerName || buyerName.toLowerCase() === "walk-in") {
+      alert("Please pick an existing creditor or add a new Creditor Name.");
       return;
     }
   } else if (paymentMethod === "DISCOUNT") {
@@ -5133,7 +5168,7 @@ async function confirmPayment() {
       loadPOSProducts();
       loadDashboard();
       loadTransactions();
-      if (paymentMethod === "CREDIT" && typeof loadCredits === "function") {
+      if ((paymentMethod === "CREDIT" || (paymentMethod === "SPLIT" && splitSecMethod === "CREDIT")) && typeof loadCredits === "function") {
         loadCredits();
       }
       const smeProdView = document.getElementById("sme-view-products");
@@ -12034,49 +12069,63 @@ async function handleGlobalBarcode(code) {
 
 async function loadCredits() {
   try {
-    const res = await fetchAuth(`${API_URL}/credits`);
+    const res = await fetchAuth(`${API_URL}/credits?force_refresh=1&_t=${Date.now()}`);
     if (res.ok) {
       const data = await res.json();
       const container = document.getElementById("credits-list-container");
-      if (!container) return;
-      container.innerHTML = "";
 
       const groups = {};
-      data.credits.forEach((c) => {
-        const name = c.buyer_name || "Unknown";
-        if (!groups[name]) {
-          groups[name] = {
-            buyer_name: name,
+      (data.credits || []).forEach((c) => {
+        const rawName = (c.buyer_name || "Unknown").trim();
+        const key = rawName.toLowerCase();
+        if (!groups[key]) {
+          groups[key] = {
+            buyer_name: rawName,
             buyer_phone: c.buyer_phone || "",
             total_balance: 0,
             latest_date: new Date(0),
             transactions: [],
           };
         }
-        groups[name].total_balance += Number(c.balance || 0);
-        groups[name].transactions.push(c);
+        groups[key].total_balance += Number(c.balance || 0);
+        groups[key].transactions.push(c);
 
         // Track the latest transaction date for sorting and updating phone number
         const d = new Date(String(c.created_at).replace(" ", "T"));
-        if (!isNaN(d) && d > groups[name].latest_date) {
-          groups[name].latest_date = d;
-          if (c.buyer_phone) groups[name].buyer_phone = c.buyer_phone;
+        if (!isNaN(d) && d > groups[key].latest_date) {
+          groups[key].latest_date = d;
+          if (c.buyer_phone) groups[key].buyer_phone = c.buyer_phone;
         }
       });
 
-      const sortedGroups = Object.values(groups).sort(
-        (a, b) => b.latest_date - a.latest_date,
-      );
-      window.creditGroups = groups; // Store globally for printStatement
+      // Only keep creditors with remaining balance > 0 (cleared creditors are removed)
+      const activeGroups = Object.values(groups)
+        .filter((g) => g.total_balance > 0.01)
+        .sort((a, b) => b.latest_date - a.latest_date);
 
-      if (sortedGroups.length === 0) {
+      // Map by display name for printStatement compatibility
+      const groupsByName = {};
+      activeGroups.forEach((g) => {
+        groupsByName[g.buyer_name] = g;
+      });
+      window.creditGroups = groupsByName; // Store globally for printStatement
+
+      // Keep the Admin/Supervisor login reminder banner synced with active creditors
+      if (typeof checkCreditorReminderBanner === "function") {
+        checkCreditorReminderBanner(activeGroups, true);
+      }
+
+      if (!container) return;
+      container.innerHTML = "";
+
+      if (activeGroups.length === 0) {
         container.innerHTML =
-          '<div style="text-align:center; padding:30px; color:#94A3B8;">No credit records found.</div>';
+          '<div style="text-align:center; padding:30px; color:#94A3B8;">No active credit accounts found.</div>';
         return;
       }
 
       let grandTotal = 0;
-      sortedGroups.forEach((g) => {
+      activeGroups.forEach((g) => {
         if (g.total_balance > 0) grandTotal += g.total_balance;
       });
 
@@ -12090,17 +12139,16 @@ async function loadCredits() {
       summaryDiv.style.justifyContent = "space-between";
       summaryDiv.style.alignItems = "center";
       summaryDiv.innerHTML = `
-                <div style="font-weight:700; font-size:1.05rem; color:var(--text);">Grand Total Outstanding</div>
-                <div style="font-weight:800; font-size:1.25rem; color:#EF4444;">UGX ${grandTotal.toLocaleString()}</div>
+                <div style="font-weight:700; font-size:1.05rem; color:var(--text);">Grand Total Outstanding (${activeGroups.length} Creditor${activeGroups.length === 1 ? "" : "s"})</div>
+                <div style="font-weight:800; font-size:1.25rem; color:#EF4444;">UGX ${Math.round(grandTotal).toLocaleString()}</div>
             `;
       container.appendChild(summaryDiv);
 
-      sortedGroups.forEach((g) => {
-        // If they have zero balance, maybe style it differently, but still allow statement printing
+      activeGroups.forEach((g) => {
         const balanceColor = g.total_balance > 0 ? "var(--primary)" : "#10B981";
         const balanceText =
           g.total_balance > 0
-            ? `UGX ${g.total_balance.toLocaleString()}`
+            ? `UGX ${Math.round(g.total_balance).toLocaleString()}`
             : "CLEARED";
 
         let historyHtml = `
@@ -12109,6 +12157,7 @@ async function loadCredits() {
                             <tr>
                                 <th style="padding:6px; text-align:left; border-bottom:1px solid var(--border);">Date & Time</th>
                                 <th style="padding:6px; text-align:center; border-bottom:1px solid var(--border);">Type</th>
+                                <th style="padding:6px; text-align:left; border-bottom:1px solid var(--border);">Served By</th>
                                 <th style="padding:6px; text-align:right; border-bottom:1px solid var(--border);">Total</th>
                                 <th style="padding:6px; text-align:right; border-bottom:1px solid var(--border);">Paid</th>
                                 <th style="padding:6px; text-align:right; border-bottom:1px solid var(--border);">Balance</th>
@@ -12123,13 +12172,21 @@ async function loadCredits() {
           const typeLabel = isPayment
             ? `<span style="font-size:0.72rem; background:#d1fae5; color:#065f46; padding:2px 7px; border-radius:20px; font-weight:700;">PAYMENT</span>`
             : `<span style="font-size:0.72rem; background:#dbeafe; color:#1e40af; padding:2px 7px; border-radius:20px; font-weight:700;">CREDIT</span>`;
+          const invBadge = !isPayment && t.invoice_number
+            ? `<div style="font-size:0.7rem;color:var(--text-muted);margin-top:2px;">${formatDocNo("INV", t.invoice_number)}</div>`
+            : "";
+          const servedByLabel = escapeHtml(t.served_by || (isPayment ? "Staff" : "Cashier"));
+          const servedByHtml = isPayment
+            ? `<span style="font-size:0.76rem; color:#059669; font-weight:600;"><i class="fa-solid fa-hand-holding-dollar"></i> ${servedByLabel}</span>`
+            : `<span style="font-size:0.76rem; background:rgba(79,70,229,0.12); color:var(--primary,#4F46E5); padding:2px 8px; border-radius:10px; font-weight:700; white-space:nowrap;"><i class="fa-solid fa-user"></i> ${servedByLabel}</span>`;
           const balDisplay = isPayment
             ? `<span style="color:#10B981; font-weight:700;">-${Math.abs(Number(t.balance)).toLocaleString()}</span>`
             : `<span style="color:#EF4444;">${Number(t.balance).toLocaleString()}</span>`;
           historyHtml += `
                             <tr style="background:${rowBg}">
-                                <td style="padding:6px; border-bottom:1px solid var(--border); white-space:nowrap; font-size:0.82rem;">${formatDisplayDate(t.created_at, true)}</td>
+                                <td style="padding:6px; border-bottom:1px solid var(--border); white-space:nowrap; font-size:0.82rem;">${formatDisplayDate(t.created_at, true)}${invBadge}</td>
                                 <td style="padding:6px; text-align:center; border-bottom:1px solid var(--border);">${typeLabel}</td>
+                                <td style="padding:6px; text-align:left; border-bottom:1px solid var(--border);">${servedByHtml}</td>
                                 <td style="padding:6px; text-align:right; border-bottom:1px solid var(--border);">${isPayment ? "-" : Number(t.total_amount).toLocaleString()}</td>
                                 <td style="padding:6px; text-align:right; border-bottom:1px solid var(--border); color:#10B981;">${Number(t.amount_paid).toLocaleString()}</td>
                                 <td style="padding:6px; text-align:right; border-bottom:1px solid var(--border);">${balDisplay}</td>
@@ -12151,7 +12208,7 @@ async function loadCredits() {
                     <div class="credit-accordion-header" onclick="this.parentElement.classList.toggle('active')">
                         <div style="font-weight:700; font-size:1.05rem; display:flex; align-items:center; gap:8px;">
                             <i class="fa-solid fa-user-tag" style="color:var(--text-muted); font-size:0.9rem;"></i>
-                            ${g.buyer_name}
+                            ${escapeHtml(g.buyer_name)}
                         </div>
                         <div style="display:flex; align-items:center; gap:12px;">
                             <div style="color:${balanceColor}; font-weight:700; font-size:1rem;">${balanceText}</div>
@@ -12163,10 +12220,10 @@ async function loadCredits() {
                         </div>
                     </div>
                     <div class="credit-accordion-content">
-                        <div class='credit-detail-row'><span><i class="fa-solid fa-mobile-screen"></i> Phone Number:</span> <strong>${g.buyer_phone || "N/A"}</strong></div>
+                        <div class='credit-detail-row'><span><i class="fa-solid fa-mobile-screen"></i> Phone Number:</span> <strong>${escapeHtml(g.buyer_phone || "N/A")}</strong></div>
                         <div class='credit-detail-row'><span><i class="fa-solid fa-rotate"></i> Total Transactions:</span> <strong>${g.transactions.length}</strong></div>
                         
-                        <div style="margin-top: 15px;">
+                        <div style="margin-top: 15px; overflow-x:auto;">
                             <strong style="font-size:0.9rem;">Transaction History</strong>
                             ${historyHtml}
                         </div>
@@ -12177,7 +12234,7 @@ async function loadCredits() {
                             </button>
                             <button class="primary-btn" onclick="printStatement('${g.buyer_name.replace(/'/g, "\\'")}')"
                                 style="flex:1; min-width:140px; padding: 12px; font-size:0.95rem;">
-                                <i class="fa-solid fa-inbox"></i> Statement
+                                <i class="fa-solid fa-print"></i> Statement
                             </button>
                             <button onclick="deleteCreditAccount('${g.buyer_name.replace(/'/g, "\\'")}')"
                                 style="flex:0 0 auto; padding: 12px 18px; font-size:0.95rem; background:rgba(239, 68, 68, 0.12); color:#ef4444; border:1px solid rgba(239, 68, 68, 0.3); border-radius:6px; font-weight:700; cursor:pointer;">
@@ -12380,6 +12437,262 @@ async function setStaticIP() {
 }
 window.setStaticIP = setStaticIP;
 
+// ===== ADMIN & SUPERVISOR CREDITOR REMINDER BANNER =====
+async function checkCreditorReminderBanner(preloadedGroups = null, isRefreshOnly = false) {
+  try {
+    const _role = (USER_ROLE || localStorage.getItem("jomish_role") || "").trim().toUpperCase();
+    const _techPrefix = (localStorage.getItem("jomish_prefix") || "").toLowerCase();
+    const isGlobalTech = _role === "TECH" && (!_techPrefix || _techPrefix === "public");
+    const isAdminOrSupervisor =
+      !isGlobalTech &&
+      (["ADMIN", "SUPERVISOR", "CEO", "MANAGER", "FINANCE MANAGER"].includes(_role) ||
+        _role.includes("ADMIN") ||
+        _role.includes("SUPERVISOR"));
+    if (!isAdminOrSupervisor) return;
+
+    const existingBanner = document.getElementById("creditor-reminder-banner");
+    const wasDismissed = sessionStorage.getItem("creditor_banner_dismissed") === "1";
+
+    // If dismissed this login session, do not re-open on background refresh unless currently visible
+    if (wasDismissed && !existingBanner) return;
+    if (isRefreshOnly && wasDismissed && !existingBanner) return;
+
+    let activeCreditors = [];
+    if (Array.isArray(preloadedGroups)) {
+      activeCreditors = preloadedGroups
+        .filter((g) => Number(g.total_balance || 0) > 0.01)
+        .map((g) => ({
+          name: g.buyer_name,
+          phone: g.buyer_phone || "",
+          balance: Math.round(Number(g.total_balance || 0)),
+        }));
+    } else {
+      const res = await fetchAuth(`${API_URL}/buyers?force_refresh=1&_t=${Date.now()}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      activeCreditors = (Array.isArray(data.clients) ? data.clients : []).filter(
+        (c) => Number(c.balance || 0) > 0.01
+      );
+    }
+
+    // If all credits are cleared, remove the banner immediately
+    if (activeCreditors.length === 0) {
+      if (existingBanner) existingBanner.remove();
+      return;
+    }
+
+    const totalOwed = activeCreditors.reduce((sum, c) => sum + Number(c.balance || 0), 0);
+    const itemsHtml = activeCreditors
+      .map(
+        (c) => `
+          <span style="display:inline-flex; align-items:center; gap:6px; background:rgba(0,0,0,0.22); border:1px solid rgba(255,255,255,0.28); padding:4px 10px; border-radius:999px; font-size:0.8rem; font-weight:600; white-space:nowrap;">
+            <i class="fa-solid fa-user"></i>
+            <span>${escapeHtml(c.name)}${c.phone ? ` (${escapeHtml(c.phone)})` : ""}</span>
+            <strong style="color:#FEF08A;">UGX ${Math.round(Number(c.balance || 0)).toLocaleString()}</strong>
+          </span>
+        `
+      )
+      .join("");
+
+    const banner = existingBanner || document.createElement("div");
+    banner.id = "creditor-reminder-banner";
+    banner.style.cssText = `
+      position:fixed; top:12px; left:50%; transform:translateX(-50%);
+      width:min(94vw, 960px); z-index:99990;
+      background:linear-gradient(135deg,#b45309,#dc2626); color:#fff;
+      padding:14px 18px; border-radius:12px;
+      box-shadow:0 12px 32px rgba(0,0,0,0.35);
+      border:1px solid rgba(255,255,255,0.22);
+    `;
+    banner.innerHTML = `
+      <div style="display:flex; align-items:flex-start; justify-content:space-between; gap:12px; flex-wrap:wrap;">
+        <div style="flex:1; min-width:240px;">
+          <div style="display:flex; align-items:center; gap:8px; font-weight:800; font-size:0.96rem; margin-bottom:6px;">
+            <i class="fa-solid fa-bell" style="color:#FDE047;"></i>
+            <span>Creditors Collection Reminder — ${activeCreditors.length} Unpaid Creditor${activeCreditors.length === 1 ? "" : "s"} (Total: UGX ${Math.round(totalOwed).toLocaleString()})</span>
+          </div>
+          <div style="font-size:0.82rem; opacity:0.95; margin-bottom:8px;">
+            Please follow up and collect money from the creditors below:
+          </div>
+          <div style="display:flex; flex-wrap:wrap; gap:6px; max-height:110px; overflow-y:auto;">
+            ${itemsHtml}
+          </div>
+        </div>
+        <div style="display:flex; align-items:center; gap:8px; flex-shrink:0;">
+          <button onclick="goToCreditsFromBanner()" style="background:#fff; color:#b45309; border:none; padding:7px 14px; border-radius:8px; cursor:pointer; font-size:0.82rem; font-weight:800; white-space:nowrap;">
+            <i class="fa-solid fa-handshake"></i> View Credits
+          </button>
+          <button onclick="dismissCreditorReminderBanner()" title="Dismiss reminder" style="background:rgba(255,255,255,0.2); border:1px solid rgba(255,255,255,0.38); color:#fff; padding:7px 12px; border-radius:8px; cursor:pointer; font-size:0.82rem; font-weight:700;">
+            Dismiss
+          </button>
+        </div>
+      </div>
+    `;
+    if (!existingBanner) {
+      document.body.appendChild(banner);
+    }
+  } catch (e) {
+    console.warn("[CreditorBanner] Failed to load reminder:", e.message);
+  }
+}
+window.checkCreditorReminderBanner = checkCreditorReminderBanner;
+
+function dismissCreditorReminderBanner() {
+  const el = document.getElementById("creditor-reminder-banner");
+  if (el) el.remove();
+  try {
+    sessionStorage.setItem("creditor_banner_dismissed", "1");
+  } catch (_) {}
+}
+window.dismissCreditorReminderBanner = dismissCreditorReminderBanner;
+
+function goToCreditsFromBanner() {
+  const posBtn = document.querySelector('[data-target="pos-terminal"]');
+  if (posBtn) posBtn.click();
+  if (typeof switchPOSView === "function") {
+    switchPOSView("credits");
+  }
+  dismissCreditorReminderBanner();
+}
+window.goToCreditsFromBanner = goToCreditsFromBanner;
+
+function _buildCreditStatementHTML(group) {
+  const bizName = localStorage.getItem("jomish_biz_name") || "JOMISH SUITE";
+  const bizContact = localStorage.getItem("jomish_biz_contact") || "";
+  const bizLocation = localStorage.getItem("jomish_biz_location") || "Kampala, Uganda";
+  const bizLogo = localStorage.getItem("jomish_logo_base64") || "";
+  const fmtUGX = (n) => Math.round(Number(n) || 0).toLocaleString();
+  const dateNowStr = new Date().toLocaleString("en-UG", { timeZone: "Africa/Kampala" });
+
+  // Sort chronologically (oldest first) for a clear account statement ledger
+  const txs = [...(group.transactions || [])].sort((a, b) => {
+    const da = new Date(String(a.created_at || "").replace(" ", "T")).getTime() || 0;
+    const db = new Date(String(b.created_at || "").replace(" ", "T")).getTime() || 0;
+    return da - db;
+  });
+
+  let totalCredited = 0;
+  let totalPaid = 0;
+  let entriesHtml = "";
+
+  txs.forEach((t) => {
+    const isPayment = t.pos_order_id === 0 || Number(t.total_amount) === 0;
+    const tot = Number(t.total_amount) || 0;
+    const paid = Number(t.amount_paid) || 0;
+    const bal = Number(t.balance) || 0;
+    if (isPayment) {
+      totalPaid += paid;
+    } else {
+      totalCredited += tot;
+      totalPaid += paid;
+    }
+    const txDate = formatDisplayDate(t.created_at, true);
+    const invLabel = !isPayment && t.invoice_number ? ` (${formatDocNo("INV", t.invoice_number)})` : "";
+    const servedBy = escapeHtml(t.served_by || (isPayment ? "Staff" : "Cashier"));
+
+    entriesHtml += `
+      <div class="tx-entry">
+        <div class="tx-top">
+          <span>${txDate}${invLabel}</span>
+          <span class="tx-type">${isPayment ? "[PAYMENT]" : "[CREDIT]"}</span>
+        </div>
+        <div class="tx-meta">${isPayment ? "Received by" : "Served by"}: <strong>${servedBy}</strong></div>
+        ${
+          isPayment
+            ? `<div class="row"><span>Payment Paid:</span><strong>UGX ${fmtUGX(paid)}</strong></div>`
+            : `<div class="tx-nums">
+                 <span>Tot:${fmtUGX(tot)}</span>
+                 <span>Pd:${fmtUGX(paid)}</span>
+                 <span><strong>Bal:${fmtUGX(bal)}</strong></span>
+               </div>`
+        }
+        ${t.promised_date ? `<div class="tx-meta">Promised: ${formatDisplayDate(t.promised_date, false)}</div>` : ""}
+      </div>
+    `;
+  });
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>CREDITOR STATEMENT - ${escapeHtml(group.buyer_name)}</title>
+<style>
+/* ─── 80mm thermal roll paper ─── */
+@page {
+    size: 80mm auto;
+    margin: 3mm 2mm;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+    font-family: 'Courier New', Courier, monospace;
+    font-size: 10pt;
+    line-height: 1.35;
+    width: 76mm;
+    color: #000;
+    background: #fff;
+}
+@media screen {
+    body {
+        max-width: 320px;
+        margin: 20px auto;
+        padding: 14px;
+        font-size: 12px;
+        border: 1px dashed #aaa;
+    }
+}
+.center { text-align: center; }
+.bold { font-weight: bold; }
+.biz-name { font-size: 13pt; font-weight: bold; text-transform: uppercase; letter-spacing: 0.5px; }
+.meta { font-size: 8.5pt; color: #333; }
+.heading { font-size: 12pt; font-weight: bold; text-align: center; margin: 4px 0; text-decoration: underline; }
+.divider { border-top: 1px dashed #666; margin: 6px 0; }
+.divider-solid { border-top: 1px solid #000; margin: 6px 0; }
+.row { display: flex; justify-content: space-between; margin: 2px 0; font-size: 9.5pt; gap: 6px; }
+.row > span:first-child { flex: 1; }
+.row > span:last-child, .row > strong:last-child { text-align: right; white-space: nowrap; }
+.total-row { display: flex; justify-content: space-between; font-weight: bold; font-size: 11.5pt; margin-top: 4px; }
+.tx-entry { padding: 4px 0; border-bottom: 1px dotted #999; }
+.tx-entry:last-child { border-bottom: none; }
+.tx-top { display: flex; justify-content: space-between; font-size: 8.5pt; font-weight: bold; gap: 4px; }
+.tx-type { white-space: nowrap; }
+.tx-meta { font-size: 8.5pt; color: #222; margin-top: 1px; }
+.tx-nums { display: flex; justify-content: space-between; font-size: 8.8pt; margin-top: 2px; gap: 4px; }
+.footer { text-align: center; font-size: 8.5pt; color: #333; margin-top: 10px; padding-top: 6px; border-top: 1px dashed #666; }
+.sig-line { margin-top: 18px; font-size: 8.5pt; text-align: center; }
+.logo { max-height: 48px; max-width: 130px; }
+</style>
+</head>
+<body>
+${bizLogo ? `<div class="center" style="margin-bottom:5px;"><img class="logo" src="${bizLogo}" alt="" onerror="this.style.display='none'"></div>` : ""}
+<div class="center" style="margin-bottom:6px;">
+    <div class="biz-name">${escapeHtml(bizName)}</div>
+    ${bizLocation ? `<div class="meta">${escapeHtml(bizLocation)}</div>` : ""}
+    ${bizContact ? `<div class="meta">${escapeHtml(bizContact)}</div>` : ""}
+</div>
+<div class="divider"></div>
+<div class="heading">CREDITOR STATEMENT</div>
+<div class="row"><span>Customer:</span><strong>${escapeHtml(group.buyer_name)}</strong></div>
+<div class="row"><span>Phone:</span><span>${escapeHtml(group.buyer_phone || "N/A")}</span></div>
+<div class="row"><span>Printed:</span><span>${dateNowStr}</span></div>
+<div class="divider"></div>
+<div class="bold" style="font-size:9.5pt; margin-bottom:4px;">ACCOUNT LEDGER (${txs.length} entr${txs.length === 1 ? "y" : "ies"})</div>
+${entriesHtml || '<div class="center meta" style="padding:6px 0;">No entries</div>'}
+<div class="divider"></div>
+<div class="row"><span>Total Credited:</span><span>UGX ${fmtUGX(totalCredited)}</span></div>
+<div class="row"><span>Total Paid:</span><span>UGX ${fmtUGX(totalPaid)}</span></div>
+<div class="divider-solid"></div>
+<div class="total-row"><span>BALANCE DUE:</span><span>UGX ${fmtUGX(group.total_balance)}</span></div>
+<div class="divider"></div>
+<div class="sig-line">Customer Sign: ____________________</div>
+<div class="sig-line">Authorized Sign: __________________</div>
+<div class="footer">
+    <div class="bold">Thank you for doing business with us.</div>
+    <div style="font-size:7.5pt; font-style:italic; margin-top:3px;">Powered by Jomish Business Suite</div>
+</div>
+</body>
+</html>`;
+}
+
 function printStatement(buyerName) {
   if (!window.creditGroups || !window.creditGroups[buyerName]) {
     alert("Could not find data for this buyer.");
@@ -12387,89 +12700,8 @@ function printStatement(buyerName) {
   }
 
   const group = window.creditGroups[buyerName];
-  const printArea = document.getElementById("statement-print-area");
-  if (!printArea) return;
-
-  const bizName = localStorage.getItem("jomish_biz_name") || "JOMISH SUITE";
-  const bizContact = localStorage.getItem("jomish_biz_contact") || "";
-  const bizLocation =
-    localStorage.getItem("jomish_biz_location") || "Kampala, Uganda";
-  const bizLogo = localStorage.getItem("jomish_biz_logo") || "";
-
-  let logoHtml = "";
-  if (bizLogo) {
-    logoHtml = `<div style="text-align:center; margin-bottom: 20px;">
-                        <img src="${bizLogo}" style="max-height:80px; max-width:200px;">
-                    </div>`;
-  }
-
-  let rowsHtml = "";
-  group.transactions.forEach((t) => {
-    rowsHtml += `
-            <tr>
-                <td style="padding:10px; border:1px solid #ccc;">${formatDisplayDate(t.created_at, false)}</td>
-                <td style="padding:10px; border:1px solid #ccc; text-align:right;">${Number(t.total_amount).toLocaleString()}</td>
-                <td style="padding:10px; border:1px solid #ccc; text-align:right;">${Number(t.amount_paid).toLocaleString()}</td>
-                <td style="padding:10px; border:1px solid #ccc; text-align:right;">${Number(t.balance).toLocaleString()}</td>
-                <td style="padding:10px; border:1px solid #ccc; text-align:right;">${t.promised_date ? formatDisplayDate(t.promised_date, false) : "-"}</td>
-            </tr>
-        `;
-  });
-
-  printArea.innerHTML = `
-        ${logoHtml}
-        <div style="text-align:center; margin-bottom: 30px;">
-            <h1 style="margin:0; font-size:24pt;">${bizName}</h1>
-            <p style="margin:5px 0 0 0; font-size:12pt; color:#555;">${bizLocation} ${bizContact ? "| " + bizContact : ""}</p>
-            <h2 style="margin:20px 0 0 0; font-size:18pt; text-decoration:underline;">ACCOUNT STATEMENT</h2>
-        </div>
-
-        <div style="margin-bottom: 30px; font-size:12pt; display:flex; justify-content:space-between;">
-            <div>
-                <strong>Customer Name:</strong> ${group.buyer_name}<br>
-                <strong>Phone Number:</strong> ${group.buyer_phone || "N/A"}
-            </div>
-            <div style="text-align:right;">
-                <strong>Date Generated:</strong> ${formatDisplayDate(new Date(), false)}<br>
-                <strong>Total Balance Owed:</strong> UGX ${group.total_balance.toLocaleString()}
-            </div>
-        </div>
-
-        <table style="width:100%; border-collapse:collapse; font-size:11pt; margin-bottom:30px;">
-            <thead>
-                <tr style="background-color:#f8fafc;">
-                    <th style="padding:10px; border:1px solid #ccc; text-align:left;">Transaction Date</th>
-                    <th style="padding:10px; border:1px solid #ccc; text-align:right;">Order Total (UGX)</th>
-                    <th style="padding:10px; border:1px solid #ccc; text-align:right;">Amount Paid (UGX)</th>
-                    <th style="padding:10px; border:1px solid #ccc; text-align:right;">Balance (UGX)</th>
-                    <th style="padding:10px; border:1px solid #ccc; text-align:right;">Promised Date</th>
-                </tr>
-            </thead>
-            <tbody>
-                            ${rowsHtml}
-            </tbody>
-        </table>
-
-        <div style="margin-top:40px; text-align:center; font-size:10pt; color:#666;">
-            <p>Thank you for doing business with us.</p>
-            <p style="margin-top:40px; border-top:1px dashed #ccc; padding-top:10px; display:inline-block; width:200px;">Authorized Signature</p>
-        </div>
-    `;
-
-  clearAllPrintModes();
-  document.body.classList.add("print-mode-statement");
-
-  const style = document.createElement("style");
-  style.id = "dynamic-print-page-style";
-  style.innerHTML = `@page { size: A4 portrait; margin: 15mm; }`;
-  document.head.appendChild(style);
-
-  setTimeout(() => {
-    window.print();
-    document.body.classList.remove("print-mode-statement");
-    const s = document.getElementById("dynamic-print-page-style");
-    if (s) s.remove();
-  }, 500);
+  const thermalHtml = _buildCreditStatementHTML(group);
+  _printHTMLQueue([thermalHtml]);
 }
 
 // â”€â”€ Mobile Hamburger Drawer â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -13966,6 +14198,12 @@ window.openPendingOrderCheckout = async function (posOrderId, totalAmount, clien
   const btnCheckout = document.getElementById("btn-checkout");
   if (btnCheckout) btnCheckout.setAttribute("data-total", Math.round(totalAmount));
 
+  const pmSelect = document.getElementById("payment-method-select");
+  if (pmSelect) {
+    pmSelect.value = "CASH";
+    if (typeof handlePaymentMethodChange === "function") handlePaymentMethodChange();
+  }
+
   const buyerInput = document.getElementById("buyer-name-input");
   if (buyerInput) buyerInput.value = clientName || "";
 
@@ -14013,13 +14251,13 @@ window.collectPendingPayment = async function (posOrderId, totalAmount) {
     }
     splitSec = Math.max(0, Math.round(totalAmount) - splitCash);
     splitSecMethod = document.getElementById("split-second-method")?.value || "MOBILE MONEY";
-    if (splitSecMethod === "CREDIT" && !buyerName) {
-      alert("Please enter Customer / Buyer Name for the remaining Credit balance.");
+    if (splitSecMethod === "CREDIT" && (!buyerName || buyerName.toLowerCase() === "walk-in")) {
+      alert("Please pick or enter a Creditor Name for the remaining Credit balance.");
       return;
     }
   } else if (paymentMethod === "CREDIT") {
-    if (!buyerName) {
-      alert("Please enter a Customer / Buyer Name for Credit transactions.");
+    if (!buyerName || buyerName.toLowerCase() === "walk-in") {
+      alert("Please pick an existing creditor or add a new Creditor Name.");
       return;
     }
     if (paid > Math.round(totalAmount)) {
@@ -14069,7 +14307,7 @@ window.collectPendingPayment = async function (posOrderId, totalAmount) {
       loadPendingCOD(true); // force=true: bypass cache after payment collection
       if (typeof loadPOSProducts === "function") loadPOSProducts();
       if (typeof loadInventory === "function") loadInventory();
-      if (paymentMethod === "CREDIT" && typeof loadCredits === "function") {
+      if ((paymentMethod === "CREDIT" || (paymentMethod === "SPLIT" && splitSecMethod === "CREDIT")) && typeof loadCredits === "function") {
         loadCredits();
       }
 

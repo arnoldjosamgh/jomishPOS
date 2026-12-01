@@ -680,6 +680,7 @@ window.onunhandledrejection = function(e) {
                 } else {
                     localStorage.removeItem('jomish_prefix');
                 }
+                try { sessionStorage.removeItem('creditor_banner_dismissed'); } catch (_) {}
                 window.location.href = 'index.html';
             } else {
                 const isTerminated = res.status === 403 && data.error && data.error.includes('terminated');
@@ -707,6 +708,7 @@ window.onunhandledrejection = function(e) {
                         } else {
                             localStorage.removeItem('jomish_prefix');
                         }
+                        try { sessionStorage.removeItem('creditor_banner_dismissed'); } catch (_) {}
                         window.location.href = 'index.html?offline=true';
                         return;
                     }
