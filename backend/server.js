@@ -298,15 +298,15 @@ app.use((req, res, next) => {
   next();
 });
 
-// Periodic background keep-alive ping to prevent Neon compute and Render web instance from sleeping
-if (process.env.DATABASE_URL || process.env.NODE_ENV === "production") {
-  const KEEPALIVE_INTERVAL_MS = 3 * 60 * 1000; // Every 3 minutes (Neon pauses at 5m, Render sleeps at 15m)
+// Background DB keep-alive is disabled by default (Aiven does not auto-suspend,
+// and Render Starter stays awake; opt in via ENABLE_DB_KEEPALIVE=true if ever needed).
+if (process.env.ENABLE_DB_KEEPALIVE === "true" && (process.env.DATABASE_URL || process.env.NODE_ENV === "production")) {
+  const KEEPALIVE_INTERVAL_MS = 3 * 60 * 1000;
   let _keepaliveRunning = false;
   setInterval(async () => {
     if (_keepaliveRunning) return;
     _keepaliveRunning = true;
     try {
-      // 1. Keep Neon Database compute warm using direct pool ping
       if (db.pool) {
         try {
           await Promise.race([
@@ -318,7 +318,6 @@ if (process.env.DATABASE_URL || process.env.NODE_ENV === "production") {
         }
       }
 
-      // 2. Keep Render Web Service active if service URL is available
       const serviceUrl = process.env.RENDER_EXTERNAL_URL ||
         process.env.APP_URL ||
         (process.env.RENDER_SERVICE_NAME ? `https://${process.env.RENDER_SERVICE_NAME}.onrender.com` : null) ||
@@ -337,7 +336,7 @@ if (process.env.DATABASE_URL || process.env.NODE_ENV === "production") {
       _keepaliveRunning = false;
     }
   }, KEEPALIVE_INTERVAL_MS);
-  console.log("[KEEPALIVE] Background 3-minute keep-alive ping initialized (Neon + Render).");
+  console.log("[KEEPALIVE] Optional DB keep-alive ping enabled.");
 }
 
 // Global API rate limit — 1200 req/min per IP.
@@ -5845,9 +5844,12 @@ app.get("/api/alerts/low-stock", authenticateToken, (req, res) => {
 
 // 15. Hardware Radar (Device Tracking)
 let _radarTimeoutRunning = false;
+let _radarNeedsSweep = true; // Run once after startup to clear stale ONLINE devices, then only after pings
+let _lastDevicePingAt = 0;
 setInterval(() => {
-  if (_radarTimeoutRunning) return; // Prevent overlapping runs if DB query is slow
+  if (_radarTimeoutRunning || !_radarNeedsSweep) return;
   _radarTimeoutRunning = true;
+  const idleLongEnough = Date.now() - _lastDevicePingAt > 150000;
   // Mark devices as OFFLINE if they haven't been seen in 120 seconds
   asyncLocalStorage.run("public", () => {
     db.run(
@@ -5855,19 +5857,19 @@ setInterval(() => {
               WHERE status = 'ONLINE' AND last_seen < datetime('now', '-120 seconds')`,
       function (err) {
         _radarTimeoutRunning = false;
-        // NOTE: must use regular function (not arrow) so 'this' refers to sqlite stmt context
-        if (err) {
-          return;
-        }
+        if (err) return;
+        if (idleLongEnough) _radarNeedsSweep = false;
         if (this.changes > 0) {
           io.emit("db_updated", { module: "devices" });
         }
       },
     );
   });
-}, 30000);
+}, 60000);
 
 app.post("/api/devices/ping", (req, res) => {
+  _radarNeedsSweep = true;
+  _lastDevicePingAt = Date.now();
   const { device_id, device_name, device_type, company_schema, client_ip } =
     req.body;
   // Determine the best IP: X-Forwarded-For > X-Real-IP > req.ip > socket remoteAddress
@@ -6384,23 +6386,24 @@ async function fetchGmailInbox() {
 
 // Background Polling (silent — errors are logged, not thrown)
 let _emailPollRunning = false;
+let _emailNotConfiguredUntil = 0;
 setInterval(async () => {
-  if (_emailPollRunning) return; // Prevent overlapping runs
+  if (_emailPollRunning || Date.now() < _emailNotConfiguredUntil) return;
   _emailPollRunning = true;
   try {
     await fetchGmailInbox();
   } catch (e) {
-    // Only log config errors once, not every 30s
-    if (
-      !e.message.includes("not configured") &&
-      !e.message.includes("missing")
-    ) {
-      console.error("[EMAIL BG]", e.message);
+    const msg = e.message || "";
+    if (msg.includes("not configured") || msg.includes("missing")) {
+      // Avoid hammering app_settings when Gmail isn't configured; re-check every 15 mins or on save
+      _emailNotConfiguredUntil = Date.now() + 15 * 60 * 1000;
+    } else {
+      console.error("[EMAIL BG]", msg);
     }
   } finally {
     _emailPollRunning = false;
   }
-}, 60 * 1000); // Poll every 60 seconds
+}, 5 * 60 * 1000); // Poll every 5 minutes when active
 
 app.get("/api/emails", authenticateToken, (req, res) => {
   db.all(
@@ -6651,6 +6654,7 @@ app.post("/api/settings/email", authenticateToken, (req, res) => {
         ],
         function (err) {
           if (err) return res.status(500).json({ error: err.message });
+          _emailNotConfiguredUntil = 0;
           res.json({ message: "Email configuration successfully updated." });
         },
       );
