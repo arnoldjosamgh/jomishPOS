@@ -266,7 +266,7 @@ app.get("/api/system/status", async (req, res) => {
   res.json({
     status: "ok",
     dbStatus: dbStatus,
-    dbType: process.env.DATABASE_URL ? "postgres" : "sqlite",
+    dbType: db.pool ? "postgres" : "sqlite",
     version: "1.0.0 (Enterprise)",
     host: os.hostname(),
     env: process.env.NODE_ENV || "development",

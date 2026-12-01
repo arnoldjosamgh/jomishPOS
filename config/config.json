@@ -2,12 +2,12 @@
   "port": 3005,
   "appName": "Jomish Business Suite 2026 1.0",
   "mDNS_name": "business-system",
-  "dbType": "postgres",
+  "dbType": "sqlite",
   "sqlite": {
     "dbName": "jomish.db"
   },
   "postgres": {
-    "connectionString": "postgresql://neondb_owner:npg_wfOXbnA3i0JY@ep-raspy-thunder-ayuhx4hs-pooler.c-5.us-east-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require",
+    "connectionString": "",
     "ssl": { "rejectUnauthorized": false }
   }
 }

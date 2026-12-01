@@ -9,6 +9,28 @@ const path = require('path');
 const fs = require('fs');
 const { AsyncLocalStorage } = require('async_hooks');
 
+// Load .env if present (without overwriting already-set platform env vars like Render)
+try {
+    const envPath = path.join(__dirname, '..', '.env');
+    if (fs.existsSync(envPath)) {
+        const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
+        for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line || line.startsWith('#')) continue;
+            const eqIdx = line.indexOf('=');
+            if (eqIdx <= 0) continue;
+            const key = line.slice(0, eqIdx).trim();
+            let val = line.slice(eqIdx + 1).trim();
+            if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+                val = val.slice(1, -1);
+            }
+            if (!(key in process.env) || process.env[key] === '') {
+                process.env[key] = val;
+            }
+        }
+    }
+} catch (_) { }
+
 const asyncLocalStorage = new AsyncLocalStorage();
 
 // Load Config
@@ -21,12 +43,26 @@ try {
     console.log('Config file not found or invalid, checking environment variables...');
 }
 
-// ---- Environment Variable Overrides (Neon / Render / Docker) ----
-// DATABASE_URL takes top priority (Neon standard connection string)
+function normalizePgConnectionString(connStr) {
+    if (!connStr || typeof connStr !== 'string') return connStr;
+    // pg v8+/pg-connection-string treats sslmode=require as verify-full unless uselibpqcompat=true,
+    // which fails against managed Postgres certs (e.g. Aiven) even when ssl.rejectUnauthorized is false.
+    if (/sslmode=(prefer|require|verify-ca)\b/i.test(connStr) && !/uselibpqcompat=/i.test(connStr)) {
+        const sep = connStr.includes('?') ? '&' : '?';
+        return `${connStr}${sep}uselibpqcompat=true`;
+    }
+    return connStr;
+}
+
+// ---- Environment Variable Overrides (Aiven / Render / Docker) ----
+// DATABASE_URL takes top priority
 if (process.env.DATABASE_URL) {
     config.dbType = 'postgres';
-    config.postgres = { connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false } };
-    console.log('[DB] Using DATABASE_URL (Neon/Render Postgres mode).');
+    config.postgres = {
+        connectionString: normalizePgConnectionString(process.env.DATABASE_URL),
+        ssl: { rejectUnauthorized: false }
+    };
+    console.log('[DB] Using DATABASE_URL (Postgres mode).');
 } else if (process.env.DB_TYPE) {
     config.dbType = process.env.DB_TYPE;
     if (config.dbType === 'postgres' && config.postgres) {
@@ -44,9 +80,8 @@ const CURRENT_VERSION = 153;
 if (config.dbType === 'postgres') {
     const poolConfig = {
         ...(typeof config.postgres === 'object' ? config.postgres : {}),
-        max: 8,  // Neon paid Starter = 25 total connections; 8 per Render instance leaves
-        // headroom for multiple instances, startup migrations, and admin queries.
-        connectionTimeoutMillis: 10000, // 10s max wait for acquiring a pool client
+        max: parseInt(process.env.PGPOOL_MAX || '6', 10),
+        connectionTimeoutMillis: 25000, // Allow queued burst queries without premature connect timeout over WAN
         idleTimeoutMillis: 15000, // close idle connections after 15s so dead sockets are dropped
         statement_timeout: 20000, // 20s statement timeout to prevent hung queries from freezing connection
         query_timeout: 20000,
@@ -55,13 +90,18 @@ if (config.dbType === 'postgres') {
         allowExitOnIdle: false
     };
     if (typeof config.postgres === 'string') {
-        poolConfig.connectionString = config.postgres;
+        poolConfig.connectionString = normalizePgConnectionString(config.postgres);
+    } else if (poolConfig.connectionString) {
+        poolConfig.connectionString = normalizePgConnectionString(poolConfig.connectionString);
+    }
+    if (!poolConfig.ssl) {
+        poolConfig.ssl = { rejectUnauthorized: false };
     }
     const pool = new Pool(poolConfig);
 
-    // Prevent Node process crash from unhandled error when Neon drops idle connections
+    // Prevent Node process crash from unhandled error when Postgres drops idle connections
     pool.on('error', (err) => {
-        console.warn('[DB Pool] Connection drop detected (Neon asleep / restarting):', err.message);
+        console.warn('[DB Pool] Connection drop detected (Postgres reconnecting):', err.message);
     });
 
     function isTransientDbError(err) {
@@ -125,7 +165,7 @@ if (config.dbType === 'postgres') {
                     throw err;
                 }
                 const delay = Math.min(800 * Math.pow(1.5, attempt - 1), 3000);
-                console.warn(`[DB] Neon database waking up (attempt ${attempt}/${maxRetries}): ${err.message}. Retrying in ${Math.round(delay)}ms...`);
+                console.warn(`[DB] Postgres retrying connection (attempt ${attempt}/${maxRetries}): ${err.message}. Retrying in ${Math.round(delay)}ms...`);
                 await new Promise(r => setTimeout(r, delay));
             }
         }
@@ -142,7 +182,7 @@ if (config.dbType === 'postgres') {
                     throw err;
                 }
                 const delay = Math.min(600 * Math.pow(1.5, attempt - 1), 2500);
-                console.warn(`[DB Query] Neon reconnecting (attempt ${attempt}/${maxRetries}): ${err.message}. Retrying in ${Math.round(delay)}ms...`);
+                console.warn(`[DB Query] Postgres reconnecting (attempt ${attempt}/${maxRetries}): ${err.message}. Retrying in ${Math.round(delay)}ms...`);
                 await new Promise(r => setTimeout(r, delay));
             }
         }
@@ -423,7 +463,14 @@ if (config.dbType === 'postgres') {
                 try {
                     c2 = await acquireClientWithRetry();
                     await c2.query(`SET search_path TO "${schemaName}", public`);
+                    const existingTblRes = await c2.query(
+                        `SELECT tablename FROM pg_tables WHERE schemaname = $1`,
+                        [schemaName]
+                    );
+                    const existingTblSet = new Set(existingTblRes.rows.map(r => r.tablename.toLowerCase()));
                     for (const sql of schema) {
+                        const m = sql.match(/CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+["`]?([a-zA-Z0-9_]+)["`]?/i);
+                        if (m && existingTblSet.has(m[1].toLowerCase())) continue;
                         try {
                             await c2.query(translateSql(sql));
                         } catch (e) {
@@ -963,7 +1010,28 @@ const schema = [
     )`
 ];
 
-function initDb() {
+async function initDb() {
+    if (config.dbType === 'postgres') {
+        const targetSchema = asyncLocalStorage.getStore() || 'public';
+        let client;
+        try {
+            client = await db.acquireClientWithRetry();
+            await client.query(`SET search_path TO "${targetSchema}"`);
+            const vRes = await client.query(`SELECT value FROM system_info WHERE key = 'version'`).catch(() => null);
+            const existingVersion = vRes && vRes.rows && vRes.rows[0] ? parseInt(vRes.rows[0].value, 10) : 0;
+            if (existingVersion < CURRENT_VERSION) {
+                for (const sql of schema) {
+                    await client.query(translateSql(sql)).catch(() => {});
+                }
+            }
+        } catch (err) {
+            console.warn(`[STARTUP] initDb(${targetSchema}) check warning:`, err.message);
+        } finally {
+            if (client) client.release();
+        }
+        checkMigrations();
+        return;
+    }
     db.serialize(() => {
         schema.forEach(sql => {
             // Convert SERIAL to INTEGER PRIMARY KEY AUTOINCREMENT for SQLite
@@ -2019,10 +2087,9 @@ if (config.dbType === 'postgres') {
 
             for (const schema of tenantSchemas) {
                 await new Promise((resolve) => {
-                    asyncLocalStorage.run(schema, () => {
-                        initDb();
-                        // Give migrations a moment to run before next schema
-                        setTimeout(resolve, 500);
+                    asyncLocalStorage.run(schema, async () => {
+                        await initDb();
+                        resolve();
                     });
                 });
                 console.log(`[STARTUP] Migrations complete for schema: ${schema}`);
