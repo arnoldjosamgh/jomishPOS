@@ -6677,7 +6677,10 @@ function _printHTMLQueue(htmlArray) {
   const iframe = document.createElement("iframe");
   iframe.id = "print-iframe";
   iframe.className = "print-iframe-queue";
-  iframe.style.cssText = "position:absolute;width:0;height:0;border:none;left:-9999px;top:-9999px;";
+  // Give the iframe real 80mm layout dimensions offscreen so Chromium lays out
+  // and paints all text before printing (0x0 iframes can send blank pages to thermal drivers).
+  iframe.style.cssText =
+    "position:fixed;left:-9999px;top:0;width:80mm;height:800px;border:none;visibility:visible;pointer-events:none;";
   document.body.appendChild(iframe);
 
   let printTriggered = false;
@@ -6688,24 +6691,56 @@ function _printHTMLQueue(htmlArray) {
     nextFired = true;
     setTimeout(() => {
       if (document.body.contains(iframe)) iframe.remove();
-    }, 1200);
+    }, 1500);
     _printHTMLQueue(htmlArray); // recursively print the next
+  };
+
+  const runAfterPaint = (win, fn) => {
+    const imgs = Array.from((win.document && win.document.images) || []);
+    const pendingImgs = imgs.filter((img) => !img.complete);
+    let fired = false;
+    const kick = () => {
+      if (fired) return;
+      fired = true;
+      const raf = win.requestAnimationFrame || window.requestAnimationFrame;
+      raf(() => raf(() => setTimeout(fn, 80)));
+    };
+    if (pendingImgs.length === 0) {
+      kick();
+      return;
+    }
+    let remaining = pendingImgs.length;
+    const onImgDone = () => {
+      remaining -= 1;
+      if (remaining <= 0) kick();
+    };
+    pendingImgs.forEach((img) => {
+      img.addEventListener("load", onImgDone, { once: true });
+      img.addEventListener("error", onImgDone, { once: true });
+    });
+    setTimeout(kick, 600);
   };
 
   const doPrintOnce = () => {
     if (printTriggered) return;
     printTriggered = true;
-    try {
-      iframe.contentWindow.focus();
-      iframe.contentWindow.print();
-    } catch (e) {
-      console.warn("Print execution error:", e);
+    const win = iframe.contentWindow;
+    if (!win) {
+      triggerNext();
+      return;
     }
-
-    if ("onafterprint" in iframe.contentWindow) {
-      iframe.contentWindow.addEventListener("afterprint", triggerNext, { once: true });
-    }
-    setTimeout(triggerNext, 3000);
+    runAfterPaint(win, () => {
+      try {
+        win.focus();
+        win.print();
+      } catch (e) {
+        console.warn("Print execution error:", e);
+      }
+      if ("onafterprint" in win) {
+        win.addEventListener("afterprint", triggerNext, { once: true });
+      }
+      setTimeout(triggerNext, 12000);
+    });
   };
 
   iframe.onload = doPrintOnce;
@@ -6715,10 +6750,10 @@ function _printHTMLQueue(htmlArray) {
   doc.write(html);
   doc.close();
 
-  // Failsafe in case doc.close() finished immediately and onload did not fire
+  // Failsafe in case doc.close() finished synchronously without firing onload
   setTimeout(() => {
     if (!printTriggered) doPrintOnce();
-  }, 250);
+  }, 350);
 }
 
 /**
@@ -12232,7 +12267,7 @@ async function loadCredits() {
                             <button class="primary-btn" onclick="openCreditPaymentModal('${g.buyer_name.replace(/'/g, "\\'")}',${g.total_balance})" style="flex:1; min-width:140px; padding: 12px; font-size:0.95rem; background: linear-gradient(135deg,#10B981,#059669);">
                                 <i class="fa-solid fa-credit-card"></i> Make a Payment
                             </button>
-                            <button class="primary-btn" onclick="printStatement('${g.buyer_name.replace(/'/g, "\\'")}')"
+                            <button class="primary-btn" data-buyer="${escapeHtml(g.buyer_name)}" onclick="printStatement(this.dataset.buyer)"
                                 style="flex:1; min-width:140px; padding: 12px; font-size:0.95rem;">
                                 <i class="fa-solid fa-print"></i> Statement
                             </button>
@@ -12560,7 +12595,11 @@ function _buildCreditStatementHTML(group) {
   const bizName = localStorage.getItem("jomish_biz_name") || "JOMISH SUITE";
   const bizContact = localStorage.getItem("jomish_biz_contact") || "";
   const bizLocation = localStorage.getItem("jomish_biz_location") || "Kampala, Uganda";
-  const bizLogo = localStorage.getItem("jomish_logo_base64") || "";
+  const domLogoEl = document.querySelector(".global-logo");
+  const domLogoSrc =
+    domLogoEl && domLogoEl.style.display !== "none" ? domLogoEl.getAttribute("src") : "";
+  const bizLogo =
+    localStorage.getItem("jomish_logo_base64") || domLogoSrc || "assets/default-logo.png";
   const fmtUGX = (n) => Math.round(Number(n) || 0).toLocaleString();
   const dateNowStr = new Date().toLocaleString("en-UG", { timeZone: "Africa/Kampala" });
 
@@ -12587,24 +12626,27 @@ function _buildCreditStatementHTML(group) {
       totalPaid += paid;
     }
     const txDate = formatDisplayDate(t.created_at, true);
-    const invLabel = !isPayment && t.invoice_number ? ` (${formatDocNo("INV", t.invoice_number)})` : "";
+    const invLabel =
+      !isPayment && t.invoice_number ? ` (${formatDocNo("INV", t.invoice_number)})` : "";
     const servedBy = escapeHtml(t.served_by || (isPayment ? "Staff" : "Cashier"));
 
     entriesHtml += `
       <div class="tx-entry">
-        <div class="tx-top">
-          <span>${txDate}${invLabel}</span>
-          <span class="tx-type">${isPayment ? "[PAYMENT]" : "[CREDIT]"}</span>
-        </div>
+        <table class="kv-table">
+          <tr>
+            <td class="tx-date">${txDate}${invLabel}</td>
+            <td class="tx-type">${isPayment ? "[PAYMENT]" : "[CREDIT]"}</td>
+          </tr>
+        </table>
         <div class="tx-meta">${isPayment ? "Received by" : "Served by"}: <strong>${servedBy}</strong></div>
         ${
           isPayment
-            ? `<div class="row"><span>Payment Paid:</span><strong>UGX ${fmtUGX(paid)}</strong></div>`
-            : `<div class="tx-nums">
-                 <span>Tot:${fmtUGX(tot)}</span>
-                 <span>Pd:${fmtUGX(paid)}</span>
-                 <span><strong>Bal:${fmtUGX(bal)}</strong></span>
-               </div>`
+            ? `<table class="kv-table"><tr><td>Payment Paid:</td><td class="val"><strong>UGX ${fmtUGX(paid)}</strong></td></tr></table>`
+            : `<table class="nums-table"><tr>
+                 <td>Tot: ${fmtUGX(tot)}</td>
+                 <td style="text-align:center;">Pd: ${fmtUGX(paid)}</td>
+                 <td style="text-align:right;"><strong>Bal: ${fmtUGX(bal)}</strong></td>
+               </tr></table>`
         }
         ${t.promised_date ? `<div class="tx-meta">Promised: ${formatDisplayDate(t.promised_date, false)}</div>` : ""}
       </div>
@@ -12623,11 +12665,13 @@ function _buildCreditStatementHTML(group) {
     margin: 3mm 2mm;
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
-body {
+html, body {
     font-family: 'Courier New', Courier, monospace;
     font-size: 10pt;
     line-height: 1.35;
     width: 76mm;
+    height: auto !important;
+    min-height: 0 !important;
     color: #000;
     background: #fff;
 }
@@ -12640,6 +12684,16 @@ body {
         border: 1px dashed #aaa;
     }
 }
+@media print {
+    html, body {
+        width: 76mm !important;
+        max-width: none !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        border: none !important;
+        height: auto !important;
+    }
+}
 .center { text-align: center; }
 .bold { font-weight: bold; }
 .biz-name { font-size: 13pt; font-weight: bold; text-transform: uppercase; letter-spacing: 0.5px; }
@@ -12647,23 +12701,24 @@ body {
 .heading { font-size: 12pt; font-weight: bold; text-align: center; margin: 4px 0; text-decoration: underline; }
 .divider { border-top: 1px dashed #666; margin: 6px 0; }
 .divider-solid { border-top: 1px solid #000; margin: 6px 0; }
-.row { display: flex; justify-content: space-between; margin: 2px 0; font-size: 9.5pt; gap: 6px; }
-.row > span:first-child { flex: 1; }
-.row > span:last-child, .row > strong:last-child { text-align: right; white-space: nowrap; }
-.total-row { display: flex; justify-content: space-between; font-weight: bold; font-size: 11.5pt; margin-top: 4px; }
-.tx-entry { padding: 4px 0; border-bottom: 1px dotted #999; }
+table { width: 100%; border-collapse: collapse; }
+.kv-table td { font-size: 9.5pt; padding: 1px 0; vertical-align: top; }
+.kv-table td.val { text-align: right; white-space: nowrap; }
+.total-table td { font-size: 11.5pt; font-weight: bold; padding: 2px 0; }
+.total-table td.val { text-align: right; white-space: nowrap; }
+.tx-entry { padding: 4px 0; border-bottom: 1px dotted #999; break-inside: avoid; page-break-inside: avoid; }
 .tx-entry:last-child { border-bottom: none; }
-.tx-top { display: flex; justify-content: space-between; font-size: 8.5pt; font-weight: bold; gap: 4px; }
-.tx-type { white-space: nowrap; }
+.tx-date { font-size: 8.5pt; font-weight: bold; }
+.tx-type { font-size: 8.5pt; font-weight: bold; text-align: right; white-space: nowrap; }
 .tx-meta { font-size: 8.5pt; color: #222; margin-top: 1px; }
-.tx-nums { display: flex; justify-content: space-between; font-size: 8.8pt; margin-top: 2px; gap: 4px; }
+.nums-table td { font-size: 8.8pt; padding-top: 2px; width: 33.33%; }
 .footer { text-align: center; font-size: 8.5pt; color: #333; margin-top: 10px; padding-top: 6px; border-top: 1px dashed #666; }
-.sig-line { margin-top: 18px; font-size: 8.5pt; text-align: center; }
+.sig-line { margin-top: 16px; font-size: 8.5pt; text-align: center; }
 .logo { max-height: 48px; max-width: 130px; }
 </style>
 </head>
 <body>
-${bizLogo ? `<div class="center" style="margin-bottom:5px;"><img class="logo" src="${bizLogo}" alt="" onerror="this.style.display='none'"></div>` : ""}
+<div class="center" style="margin-bottom:5px;"><img class="logo" src="${bizLogo}" alt="" onerror="this.style.display='none'"></div>
 <div class="center" style="margin-bottom:6px;">
     <div class="biz-name">${escapeHtml(bizName)}</div>
     ${bizLocation ? `<div class="meta">${escapeHtml(bizLocation)}</div>` : ""}
@@ -12671,17 +12726,23 @@ ${bizLogo ? `<div class="center" style="margin-bottom:5px;"><img class="logo" sr
 </div>
 <div class="divider"></div>
 <div class="heading">CREDITOR STATEMENT</div>
-<div class="row"><span>Customer:</span><strong>${escapeHtml(group.buyer_name)}</strong></div>
-<div class="row"><span>Phone:</span><span>${escapeHtml(group.buyer_phone || "N/A")}</span></div>
-<div class="row"><span>Printed:</span><span>${dateNowStr}</span></div>
+<table class="kv-table">
+    <tr><td>Customer:</td><td class="val"><strong>${escapeHtml(group.buyer_name)}</strong></td></tr>
+    <tr><td>Phone:</td><td class="val">${escapeHtml(group.buyer_phone || "N/A")}</td></tr>
+    <tr><td>Printed:</td><td class="val">${dateNowStr}</td></tr>
+</table>
 <div class="divider"></div>
 <div class="bold" style="font-size:9.5pt; margin-bottom:4px;">ACCOUNT LEDGER (${txs.length} entr${txs.length === 1 ? "y" : "ies"})</div>
 ${entriesHtml || '<div class="center meta" style="padding:6px 0;">No entries</div>'}
 <div class="divider"></div>
-<div class="row"><span>Total Credited:</span><span>UGX ${fmtUGX(totalCredited)}</span></div>
-<div class="row"><span>Total Paid:</span><span>UGX ${fmtUGX(totalPaid)}</span></div>
+<table class="kv-table">
+    <tr><td>Total Credited:</td><td class="val">UGX ${fmtUGX(totalCredited)}</td></tr>
+    <tr><td>Total Paid:</td><td class="val">UGX ${fmtUGX(totalPaid)}</td></tr>
+</table>
 <div class="divider-solid"></div>
-<div class="total-row"><span>BALANCE DUE:</span><span>UGX ${fmtUGX(group.total_balance)}</span></div>
+<table class="total-table">
+    <tr><td>BALANCE DUE:</td><td class="val">UGX ${fmtUGX(group.total_balance)}</td></tr>
+</table>
 <div class="divider"></div>
 <div class="sig-line">Customer Sign: ____________________</div>
 <div class="sig-line">Authorized Sign: __________________</div>
@@ -12694,12 +12755,19 @@ ${entriesHtml || '<div class="center meta" style="padding:6px 0;">No entries</di
 }
 
 function printStatement(buyerName) {
-  if (!window.creditGroups || !window.creditGroups[buyerName]) {
+  const groups = window.creditGroups || {};
+  let group = groups[buyerName];
+  if (!group && buyerName) {
+    const norm = String(buyerName).trim().toLowerCase();
+    group = Object.values(groups).find(
+      (g) => String(g.buyer_name || "").trim().toLowerCase() === norm
+    );
+  }
+  if (!group) {
     alert("Could not find data for this buyer.");
     return;
   }
 
-  const group = window.creditGroups[buyerName];
   const thermalHtml = _buildCreditStatementHTML(group);
   _printHTMLQueue([thermalHtml]);
 }
