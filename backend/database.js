@@ -49,24 +49,38 @@ try {
 
 function normalizePgConnectionString(connStr) {
     if (!connStr || typeof connStr !== 'string') return connStr;
+    let s = connStr.trim();
+    // Auto-strip accidental prefixes pasted into hosting UIs (e.g. "DATABASE_URL=postgres://..." or "psql '...'")
+    s = s.replace(/^[A-Za-z0-9_]+DATABASE_URL\s*=\s*/i, '');
+    s = s.replace(/^DATABASE_URL\s*=\s*/i, '');
+    s = s.replace(/^psql\s+/i, '').trim();
+    if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+        s = s.slice(1, -1).trim();
+    }
     // pg v8+/pg-connection-string treats sslmode=require as verify-full unless uselibpqcompat=true,
     // which fails against managed Postgres certs (e.g. Aiven) even when ssl.rejectUnauthorized is false.
-    if (/sslmode=(prefer|require|verify-ca)\b/i.test(connStr) && !/uselibpqcompat=/i.test(connStr)) {
-        const sep = connStr.includes('?') ? '&' : '?';
-        return `${connStr}${sep}uselibpqcompat=true`;
+    if (/sslmode=(prefer|require|verify-ca)\b/i.test(s) && !/uselibpqcompat=/i.test(s)) {
+        const sep = s.includes('?') ? '&' : '?';
+        s = `${s}${sep}uselibpqcompat=true`;
     }
-    return connStr;
+    return s;
 }
 
 // ---- Environment Variable Overrides (Aiven / Render / Docker) ----
 // DATABASE_URL takes top priority
 if (process.env.DATABASE_URL) {
+    const cleanUrl = normalizePgConnectionString(process.env.DATABASE_URL);
     config.dbType = 'postgres';
     config.postgres = {
-        connectionString: normalizePgConnectionString(process.env.DATABASE_URL),
+        connectionString: cleanUrl,
         ssl: { rejectUnauthorized: false }
     };
-    console.log('[DB] Using DATABASE_URL (Postgres mode).');
+    try {
+        const u = new URL(cleanUrl);
+        console.log(`[DB] Using DATABASE_URL (Postgres host: ${u.hostname}, db: ${u.pathname.replace(/^\//, '')}).`);
+    } catch (_) {
+        console.log('[DB] Using DATABASE_URL (Postgres mode).');
+    }
 } else if (process.env.DB_TYPE) {
     config.dbType = process.env.DB_TYPE;
     if (config.dbType === 'postgres' && config.postgres) {
