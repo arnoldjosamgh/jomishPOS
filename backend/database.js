@@ -9,10 +9,14 @@ const path = require('path');
 const fs = require('fs');
 const { AsyncLocalStorage } = require('async_hooks');
 
-// Load .env if present (without overwriting already-set platform env vars like Render)
+// Load .env if present (local .env or Render Secret Files /etc/secrets/.env, without overwriting platform env vars)
 try {
-    const envPath = path.join(__dirname, '..', '.env');
-    if (fs.existsSync(envPath)) {
+    const envCandidates = [
+        path.join(__dirname, '..', '.env'),
+        '/etc/secrets/.env'
+    ];
+    for (const envPath of envCandidates) {
+        if (!fs.existsSync(envPath)) continue;
         const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
         for (const rawLine of lines) {
             const line = rawLine.trim();
@@ -589,7 +593,14 @@ if (config.dbType === 'postgres') {
     // throw a clear error instead of crashing with a confusing TypeError.
     if (!sqlite3) {
         console.error('[DB] FATAL: sqlite3 native module is not available and no DATABASE_URL is set.');
-        console.error('[DB] If you are deploying to a cloud host (Railway, Render, etc.), please set the DATABASE_URL environment variable to a PostgreSQL connection string (e.g. from Neon.tech).');
+        console.error('[DB] Diagnostics:', {
+            service: process.env.RENDER_SERVICE_NAME || 'unknown',
+            nodeEnv: process.env.NODE_ENV || 'unset',
+            hasDatabaseUrl: Boolean(process.env.DATABASE_URL),
+            hasDbType: Boolean(process.env.DB_TYPE),
+            configDbType: config.dbType
+        });
+        console.error('[DB] If you are deploying to Render, add DATABASE_URL in Service -> Environment (or Secret File /etc/secrets/.env) and click "Save, rebuild, and deploy".');
         process.exit(1);
     }
     const baseDir = process.pkg ? process.cwd() : path.join(__dirname, '..');
