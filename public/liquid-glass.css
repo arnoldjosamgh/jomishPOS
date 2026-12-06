@@ -367,10 +367,34 @@ html[data-theme="dark"] #pos-tab-bar.lg-dock > #pos-nav-finance:not(.active) {
   color: #fbbf24 !important;
 }
 
-/* SME Header compact responsive layout with Liquid Glass dock */
-#sme-business > header {
-  gap: 10px !important;
+/* Enforce mutual visibility between main sections so inactive #pos-terminal
+   never stays stacked below #sme-business (which pushed nav down the page). */
+.main-content > .view-section:not(.active),
+#pos-terminal:not(.active),
+#sme-business:not(.active) {
+  display: none !important;
+}
+
+#sme-business.active {
+  padding: 14px 20px 28px !important;
+  margin: 0 !important;
+}
+
+#sme-business.active > header {
+  margin-top: 0 !important;
+  margin-bottom: 18px !important;
+  padding: 0 !important;
+  display: flex !important;
+  justify-content: space-between !important;
+  align-items: center !important;
   flex-wrap: wrap !important;
+  gap: 10px !important;
+}
+
+/* SME Header compact responsive layout with Liquid Glass dock */
+#sme-business > header h1 {
+  font-size: 1.35rem !important;
+  margin: 0 !important;
 }
 #sme-nav-bar {
   max-width: 100% !important;

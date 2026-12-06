@@ -6230,7 +6230,10 @@ function _buildShiftPreview(r) {
 
   el.innerHTML =
     '<div style="text-align:center;font-weight:800;font-size:1.05rem;margin-bottom:6px;">' + (localStorage.getItem("jomish_biz_name") || "Jomish Business") + '</div>' +
-    '<div style="text-align:center;margin-bottom:12px;font-size:0.82rem;color:var(--text-muted);">Cashier: <strong>' + (r.cashier_name || "Cashier") + '</strong></div>' +
+    '<div style="text-align:center;margin-bottom:12px;font-size:0.82rem;color:var(--text-muted);">' +
+      (r.shift_id ? 'Shift <strong>#' + r.shift_id + '</strong> &nbsp;|&nbsp; ' : '') +
+      'Cashier: <strong>' + (r.cashier_name || "Cashier") + '</strong>' +
+    '</div>' +
     divider +
     row("Shift Started:", new Date(r.start_time).toLocaleString("en-UG")) +
     row("(+) Opening Income / Capital:", fmt(r.start_cash)) +
@@ -6333,6 +6336,27 @@ window.printEndShiftReport = function(report) {
     diffColor = "#dc2626";
   }
   
+  const shiftTxs = Array.isArray(report.transactions) ? report.transactions : [];
+  const fmtShiftTime = (iso) => {
+    if (!iso) return "—";
+    try { return new Date(iso).toLocaleString("en-UG", { timeZone: "Africa/Kampala" }); } catch (_) { return String(iso); }
+  };
+  const fmtShortTime = (iso) => {
+    if (!iso) return "—";
+    try { return new Date(iso).toLocaleTimeString("en-UG", { timeZone: "Africa/Kampala", hour: "2-digit", minute: "2-digit" }); } catch (_) { return ""; }
+  };
+  const shiftTxRows = shiftTxs.map((tx) => {
+    const isInc = tx.type === "INCOME" || tx.type === "FLOAT_IN" || tx.type === "CASH_IN";
+    const sign = isInc ? "+" : "-";
+    const rn = formatDocNo("RCPT", tx.receipt_no || tx.id);
+    const staff = escapeHtml(tx.cashier_name || "Staff");
+    const desc = escapeHtml((tx.description || tx.type || "").slice(0, 32));
+    return `<tr>
+      <td style="padding:2px 0;font-size:8.5pt;"><strong>${rn}</strong> ${fmtShortTime(tx.transaction_date)}<br><span style="color:#444;">${staff}: ${desc}</span></td>
+      <td style="padding:2px 0;text-align:right;white-space:nowrap;font-size:8.5pt;font-weight:bold;">${sign}${Number(tx.amount || 0).toLocaleString()}</td>
+    </tr>`;
+  }).join("");
+
   const html = `
     <!DOCTYPE html>
     <html lang="en">
@@ -6341,35 +6365,38 @@ window.printEndShiftReport = function(report) {
         <style>
           @page { size: 80mm auto; margin: 3mm 2mm; }
           * { box-sizing: border-box; margin: 0; padding: 0; }
-          body { font-family: 'Courier New', Courier, monospace; font-size: 11pt; line-height: 1.4; width: 76mm; color: #000; background: #fff; padding: 10px; }
+          html, body { font-family: 'Courier New', Courier, monospace; font-size: 10.5pt; line-height: 1.35; width: 76mm; color: #000; background: #fff; }
           .center { text-align: center; }
           .bold { font-weight: bold; }
-          .row { display: flex; margin-bottom: 5px; }
+          .row { display: flex; margin-bottom: 4px; }
           .row > span:first-child { width: 50%; }
           .row > span:last-child { width: 50%; text-align: left; }
           .divider { border-top: 1px dashed #000; margin: 6px 0; }
+          table { width: 100%; border-collapse: collapse; }
+          tr { break-inside: avoid; page-break-inside: avoid; }
         </style>
       </head>
       <body>
-        <div class="center bold" style="font-size:16pt; margin-bottom: 5px;">${bizName}</div>
-        <div class="center bold" style="font-size:14pt; margin-bottom: 10px;">CASHIER SHIFT REPORT</div>
-        <div class="row"><span>Cashier:</span><span class="bold">${report.cashier_name}</span></div>
-        <div class="row"><span>Started:</span><span>${new Date(report.start_time).toLocaleString("en-UG")}</span></div>
-        <div class="row"><span>Ended:</span><span>${new Date(report.end_time).toLocaleString("en-UG")}</span></div>
+        <div class="center bold" style="font-size:15pt; margin-bottom: 4px;">${escapeHtml(bizName)}</div>
+        <div class="center bold" style="font-size:12.5pt; margin-bottom: 8px;">CASHIER SHIFT REPORT</div>
+        ${report.shift_id ? `<div class="row"><span>Shift #:</span><span class="bold">#${report.shift_id}</span></div>` : ""}
+        <div class="row"><span>Cashier:</span><span class="bold">${escapeHtml(report.cashier_name)}</span></div>
+        <div class="row"><span>Started:</span><span>${fmtShiftTime(report.start_time)}</span></div>
+        <div class="row"><span>Ended:</span><span>${fmtShiftTime(report.end_time)}</span></div>
         <div class="divider"></div>
-        <div style="font-weight:bold; font-size:11pt; margin-bottom:5px;">CASH DRAWER RECONCILIATION</div>
+        <div style="font-weight:bold; font-size:10.5pt; margin-bottom:5px;">CASH DRAWER RECONCILIATION</div>
         <div class="row"><span>Starting Capital:</span><span>UGX ${(report.start_cash || 0).toLocaleString()}</span></div>
         <div class="row"><span>(+) Cash Sales:</span><span>UGX ${(report.cash_sales || 0).toLocaleString()}</span></div>
-        <div class="row" style="color:#7c3aed; font-weight:bold;"><span>(+) Mobile Money:</span><span>+UGX ${momoSales.toLocaleString()}</span></div>
-        ${Number(report.income_transactions || 0) > 0 ? `<div class="row" style="color:#16a34a; font-weight:bold;"><span>(+) Income (Manual):</span><span>+UGX ${Number(report.income_transactions).toLocaleString()}</span></div>` : ""}
-        <div class="row" style="color:#16a34a; font-weight:bold;"><span>(+) Cash In (Float):</span><span>+UGX ${(report.cash_in || 0).toLocaleString()}</span></div>
-        <div class="row" style="color:#dc2626; font-weight:bold;"><span>(-) Cashier Expenses:</span><span>-UGX ${(report.expenses || 0).toLocaleString()}</span></div>
+        <div class="row" style="font-weight:bold;"><span>(+) Mobile Money:</span><span>+UGX ${momoSales.toLocaleString()}</span></div>
+        ${Number(report.income_transactions || 0) > 0 ? `<div class="row" style="font-weight:bold;"><span>(+) Income (Manual):</span><span>+UGX ${Number(report.income_transactions).toLocaleString()}</span></div>` : ""}
+        <div class="row" style="font-weight:bold;"><span>(+) Cash In (Float):</span><span>+UGX ${(report.cash_in || 0).toLocaleString()}</span></div>
+        <div class="row" style="font-weight:bold;"><span>(-) Cashier Expenses:</span><span>-UGX ${(report.expenses || 0).toLocaleString()}</span></div>
         <div class="divider"></div>
-        <div class="row bold" style="font-size:12.5pt;"><span>Total Collected:</span><span>UGX ${grandTotal.toLocaleString()}</span></div>
-        ${momoSales > 0 ? `<div class="row" style="font-size:9.5pt;color:#7c3aed;"><span>  ↳ on Mobile Money:</span><span>UGX ${momoSales.toLocaleString()}</span></div>
-        <div class="row" style="font-size:9.5pt;color:#555;"><span>  ↳ Physical Cash in Drawer:</span><span>UGX ${cashOnly.toLocaleString()}</span></div>` : ""}
-        <div class="row bold" style="font-size:12.5pt;"><span>Cash Counted (Actual):</span><span>UGX ${countedCash.toLocaleString()}</span></div>
-        <div class="row bold" style="font-size:11pt; color:${diffColor};"><span>Reconciliation:</span><span>${diffLabel}</span></div>
+        <div class="row bold" style="font-size:11.5pt;"><span>Total Collected:</span><span>UGX ${grandTotal.toLocaleString()}</span></div>
+        ${momoSales > 0 ? `<div class="row" style="font-size:9pt;"><span>  - on Mobile Money:</span><span>UGX ${momoSales.toLocaleString()}</span></div>
+        <div class="row" style="font-size:9pt;"><span>  - Physical Cash:</span><span>UGX ${cashOnly.toLocaleString()}</span></div>` : ""}
+        <div class="row bold" style="font-size:11.5pt;"><span>Cash Counted:</span><span>UGX ${countedCash.toLocaleString()}</span></div>
+        <div class="row bold" style="font-size:10.5pt; color:${diffColor};"><span>Reconciliation:</span><span>${diffLabel}</span></div>
         <div class="divider"></div>
         <div style="font-weight:bold; margin-bottom:4px;">SALES BREAKDOWN</div>
         <div class="row"><span>Cash Sales:</span><span>UGX ${(report.cash_sales || 0).toLocaleString()}</span></div>
@@ -6377,25 +6404,19 @@ window.printEndShiftReport = function(report) {
         <div class="row bold"><span>Total Sales (All):</span><span>UGX ${(report.total_sales || 0).toLocaleString()}</span></div>
         ${Number(report.income_transactions || 0) > 0 ? `<div class="row"><span>Income Transactions:</span><span>UGX ${Number(report.income_transactions).toLocaleString()}</span></div>` : ""}
         ${report.invoice_collected ? `<div class="row"><span>Invoices/COD Paid:</span><span>UGX ${Number(report.invoice_collected).toLocaleString()}</span></div>` : ''}
-        ${report.discount_amount ? `<div class="row" style="color:#f59e0b; font-weight:bold;"><span>(-) Discounts Given:</span><span>-UGX ${Number(report.discount_amount).toLocaleString()}</span></div>` : ''}
+        ${report.discount_amount ? `<div class="row" style="font-weight:bold;"><span>(-) Discounts Given:</span><span>-UGX ${Number(report.discount_amount).toLocaleString()}</span></div>` : ''}
+        ${shiftTxs.length > 0 ? `
         <div class="divider"></div>
-        <div class="center" style="margin-top: 20px;">Cashier: ____________________</div>
+        <div style="font-weight:bold; margin-bottom:4px;">SHIFT TRANSACTIONS (${shiftTxs.length})</div>
+        <table><tbody>${shiftTxRows}</tbody></table>` : ""}
+        <div class="divider"></div>
+        <div class="center" style="margin-top: 16px;">Cashier: ____________________</div>
         <div class="center" style="margin-top: 12px;">Supervisor: _________________</div>
       </body>
     </html>
   `;
-  
-  const iframe = document.createElement("iframe");
-  iframe.style.cssText = "position:absolute;width:0;height:0;border:none;left:-9999px;top:-9999px;";
-  document.body.appendChild(iframe);
-  const doc = iframe.contentWindow.document;
-  doc.open(); doc.write(html); doc.close();
-  
-  iframe.onload = () => {
-    iframe.contentWindow.focus();
-    iframe.contentWindow.print();
-    setTimeout(() => iframe.remove(), 1000);
-  };
+
+  _printHTMLQueue([html]);
 };
 
 /**
@@ -8089,10 +8110,18 @@ async function populateCashierSelect() {
 }
 
 async function loadCashierReport() {
-  const start = document.getElementById("report-start-date").value;
-  const end = document.getElementById("report-end-date").value;
-  const cashierId = document.getElementById("report-cashier-select").value;
-  const cashierLabel = document.getElementById("report-cashier-select").options[document.getElementById("report-cashier-select").selectedIndex]?.text || "All Cashiers";
+  const startEl = document.getElementById("report-start-date");
+  const endEl = document.getElementById("report-end-date");
+  if (startEl && !startEl.value) startEl.value = getUgandaTodayDate();
+  if (endEl && !endEl.value) endEl.value = getUgandaTodayDate();
+  const start = startEl ? startEl.value : "";
+  const end = endEl ? endEl.value : "";
+  const cashierSelect = document.getElementById("report-cashier-select");
+  const cashierId = cashierSelect ? cashierSelect.value : "";
+  const cashierLabel =
+    cashierSelect?.options[cashierSelect.selectedIndex]?.text || "All Cashiers";
+  const shiftSelect = document.getElementById("report-shift-select");
+  const shiftId = shiftSelect ? shiftSelect.value : "";
 
   if (!start || !end) {
     showToast("Please select both start and end dates.", "error");
@@ -8100,12 +8129,36 @@ async function loadCashierReport() {
   }
 
   let url = `${API_URL}/reports/sme-cashier?start_date=${start}&end_date=${end}`;
-  if (cashierId) url += `&cashier_id=${cashierId}`;
+  if (cashierId) url += `&cashier_id=${encodeURIComponent(cashierId)}`;
+  if (shiftId) url += `&shift_id=${encodeURIComponent(shiftId)}`;
 
   try {
     const res = await fetchAuth(url);
     if (!res.ok) throw new Error("Failed to load report");
     const data = await res.json();
+
+    const shifts = data.shifts || [];
+    const activeShifts = shiftId
+      ? shifts.filter((s) => String(s.id || s.shift_id) === String(shiftId))
+      : shifts;
+
+    // Populate Shift picker with all shifts matching date/cashier
+    if (shiftSelect) {
+      const prevShift = shiftSelect.value;
+      shiftSelect.innerHTML = '<option value="">All Shifts in Range</option>';
+      shifts.forEach((s) => {
+        const sid = s.id || s.shift_id;
+        const opt = document.createElement("option");
+        opt.value = sid;
+        const st = formatDisplayDate(s.start_time, true);
+        const en = s.end_time ? formatDisplayDate(s.end_time, true) : "OPEN";
+        opt.textContent = `Shift #${sid} — ${s.cashier_name || "Cashier"} (${st} -> ${en})`;
+        shiftSelect.appendChild(opt);
+      });
+      if (prevShift && shifts.some((s) => String(s.id || s.shift_id) === String(prevShift))) {
+        shiftSelect.value = prevShift;
+      }
+    }
 
     // ── SUMMARY TABLE ──
     const tbody = document.querySelector("#cashier-report-table tbody");
@@ -8122,7 +8175,7 @@ async function loadCashierReport() {
         const net = inc - exp;
         const netColor = net >= 0 ? "var(--success)" : "var(--danger)";
         tr.innerHTML = `
-                  <td style="font-weight:bold;">${rep.cashier_name || "System Technician"}</td>
+                  <td style="font-weight:bold;">${escapeHtml(rep.cashier_name || "System Technician")}</td>
                   <td style="text-align:center;">${rep.income_count || 0}</td>
                   <td style="text-align:center;">${rep.expense_count || 0}</td>
                   <td style="text-align:right; color:var(--success);">UGX ${inc.toLocaleString()}</td>
@@ -8142,15 +8195,15 @@ async function loadCashierReport() {
     }
 
     const txList = data.transactions || [];
-    
-    // Aggregate new summary fields from data.reports
+
+    // Aggregate summary fields from data.reports
     let aggCashSales = 0;
     let aggMomoSales = 0;
     let aggTotalSales = 0;
     let aggTotalIncome = 0;
     let aggTotalExpense = 0;
     if (data.reports) {
-      data.reports.forEach(r => {
+      data.reports.forEach((r) => {
         aggCashSales += parseFloat(r.cash_sales) || 0;
         aggMomoSales += parseFloat(r.momo_sales) || 0;
         aggTotalSales += parseFloat(r.total_sales) || 0;
@@ -8162,70 +8215,104 @@ async function loadCashierReport() {
     const grandNet = aggTotalIncome - aggTotalExpense;
 
     // Store for print function
-    window._lastReportData = { 
-      txList, start, end, cashierLabel,
-      totalIncome: aggTotalIncome, 
-      totalExpense: aggTotalExpense, 
+    window._lastReportData = {
+      txList,
+      shifts: activeShifts,
+      start,
+      end,
+      cashierLabel,
+      totalIncome: aggTotalIncome,
+      totalExpense: aggTotalExpense,
       grandNet,
       cashSales: aggCashSales,
       momoSales: aggMomoSales,
-      totalSales: aggTotalSales
+      totalSales: aggTotalSales,
     };
+
+    const shiftCardsHtml = activeShifts.length
+      ? `<div style="display:flex; gap:10px; flex-wrap:wrap; margin-top:12px;">
+          ${activeShifts
+            .map((s) => {
+              const sid = s.id || s.shift_id;
+              const isOpen = !s.end_time || s.status === "OPEN";
+              return `<div style="padding:10px 14px; border-radius:10px; border:1px solid var(--border); background:var(--surface); font-size:0.82rem; min-width:250px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:4px;">
+                  <strong style="color:var(--primary); font-size:0.9rem;">Shift #${sid}</strong>
+                  <span style="font-size:0.7rem; font-weight:700; padding:2px 8px; border-radius:999px; background:${isOpen ? "rgba(16,185,129,0.15)" : "rgba(100,116,139,0.15)"}; color:${isOpen ? "#10b981" : "var(--text-muted)"};">${isOpen ? "OPEN" : "CLOSED"}</span>
+                </div>
+                <div>Cashier: <strong>${escapeHtml(s.cashier_name || "Cashier")}</strong></div>
+                <div style="color:var(--text-muted); margin-top:2px;">Time: <strong>${formatDisplayDate(s.start_time, true)}</strong> &rarr; <strong>${s.end_time ? formatDisplayDate(s.end_time, true) : "ACTIVE"}</strong></div>
+                <div style="margin-top:4px; display:flex; gap:12px; font-size:0.78rem;">
+                  <span>Start Cash: <strong>UGX ${Number(s.start_cash || 0).toLocaleString()}</strong></span>
+                  <span>Sales: <strong>UGX ${Number(s.total_sales || 0).toLocaleString()}</strong></span>
+                </div>
+              </div>`;
+            })
+            .join("")}
+        </div>`
+      : "";
 
     let txRows = "";
     txList.forEach((tx) => {
-      // FLOAT_IN and CASH_IN are cash going INTO the drawer — treat as income
       const isIncome = tx.type === "INCOME" || tx.type === "FLOAT_IN" || tx.type === "CASH_IN";
       const color = isIncome ? "#10b981" : "#ef4444";
       const sign = isIncome ? "+" : "-";
       const typeLabel = tx.type === "FLOAT_IN" ? "Opening Float" : tx.type === "CASH_IN" ? "Cash In" : tx.type;
       const rn = formatDocNo("RCPT", tx.receipt_no || tx.id);
+      const shiftTag = tx.shift_id ? `<span style="font-weight:700;color:var(--primary);">#${tx.shift_id}</span>` : "—";
       txRows += `
         <tr data-tx-id="${tx.id}" style="cursor:pointer;" onclick="if(typeof selectTxRow==='function')selectTxRow(this)">
           <td style="padding:6px 8px; border-bottom:1px solid var(--border); font-family:monospace; color:var(--primary);">${rn}</td>
+          <td style="padding:6px 8px; border-bottom:1px solid var(--border); font-size:0.8rem;">${shiftTag}</td>
           <td style="padding:6px 8px; border-bottom:1px solid var(--border); font-size:0.8rem;">${formatDisplayDate(tx.transaction_date, true)}</td>
-          <td style="padding:6px 8px; border-bottom:1px solid var(--border); font-size:0.8rem;">${tx.cashier_name || "—"}</td>
-          <td style="padding:6px 8px; border-bottom:1px solid var(--border);">${tx.description || "—"} <span style="font-size:0.75rem;color:var(--text-muted);">[${typeLabel}]</span></td>
+          <td style="padding:6px 8px; border-bottom:1px solid var(--border); font-size:0.8rem;">${escapeHtml(tx.cashier_name || "—")}</td>
+          <td style="padding:6px 8px; border-bottom:1px solid var(--border);">${escapeHtml(tx.description || "—")} <span style="font-size:0.75rem;color:var(--text-muted);">[${typeLabel}]</span></td>
           <td style="padding:6px 8px; border-bottom:1px solid var(--border); font-weight:bold; color:${color}; text-align:right;">${sign}UGX ${Number(tx.amount || 0).toLocaleString()}</td>
         </tr>`;
     });
+
+    const shiftHeading = activeShifts.length
+      ? `Shift ${activeShifts.map((s) => "#" + (s.id || s.shift_id)).join(", ")}`
+      : `${start} to ${end}`;
 
     const netColor2 = grandNet >= 0 ? "#10b981" : "#ef4444";
     detailContainer.innerHTML = `
       <div style="margin-top:24px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
         <h3 style="margin:0; font-size:1rem; color:var(--text);">
-          <i class="fa-solid fa-list"></i> Transactions — ${start} to ${end} &nbsp;|&nbsp; ${cashierLabel}
+          <i class="fa-solid fa-list"></i> Shift Statement — ${shiftHeading} &nbsp;|&nbsp; ${escapeHtml(cashierLabel)}
           <span style="font-size:0.8rem; color:var(--text-muted); margin-left:8px;">${txList.length} records</span>
         </h3>
-        <button onclick="printCashierReport('${start}','${end}','${cashierLabel}')" class="primary-btn" style="padding:8px 18px; font-size:0.85rem;">
-          <i class="fa-solid fa-print"></i> Print Report
+        <button data-start="${escapeHtml(start)}" data-end="${escapeHtml(end)}" data-cashier="${escapeHtml(cashierLabel)}" onclick="printCashierReport(this.dataset.start, this.dataset.end, this.dataset.cashier)" class="primary-btn" style="padding:8px 18px; font-size:0.85rem;">
+          <i class="fa-solid fa-print"></i> Print Statement
         </button>
       </div>
+      ${shiftCardsHtml}
       <div style="overflow-x:auto; margin-top:12px;">
         <table style="width:100%; border-collapse:collapse; font-size:0.85rem;">
           <thead>
             <tr style="background:var(--primary); color:white;">
               <th style="padding:8px; text-align:left;">RCPT #</th>
+              <th style="padding:8px; text-align:left;">Shift</th>
               <th style="padding:8px; text-align:left;">Date & Time</th>
-              <th style="padding:8px; text-align:left;">Cashier</th>
+              <th style="padding:8px; text-align:left;">Recorded By</th>
               <th style="padding:8px; text-align:left;">Description</th>
               <th style="padding:8px; text-align:right;">Amount</th>
             </tr>
           </thead>
-          <tbody>${txRows || '<tr><td colspan="5" style="text-align:center;padding:20px;color:var(--text-muted);">No transactions in this period.</td></tr>'}</tbody>
+          <tbody>${txRows || '<tr><td colspan="6" style="text-align:center;padding:20px;color:var(--text-muted);">No transactions in this shift/period.</td></tr>'}</tbody>
           <tfoot>
             <tr style="background:var(--surface); font-weight:bold; border-top:2px solid var(--primary);">
-              <td colspan="3" style="padding:8px;"></td>
+              <td colspan="4" style="padding:8px;"></td>
               <td style="padding:8px; text-align:right;">TOTAL INCOME:</td>
               <td style="padding:8px; text-align:right; color:#10b981;">+UGX ${aggTotalIncome.toLocaleString()}</td>
             </tr>
             <tr style="background:var(--surface); font-weight:bold;">
-              <td colspan="3"></td>
+              <td colspan="4"></td>
               <td style="padding:8px; text-align:right;">TOTAL EXPENSE:</td>
               <td style="padding:8px; text-align:right; color:#ef4444;">-UGX ${aggTotalExpense.toLocaleString()}</td>
             </tr>
             <tr style="background:var(--surface); font-weight:bold; font-size:1rem;">
-              <td colspan="3"></td>
+              <td colspan="4"></td>
               <td style="padding:8px; text-align:right;">NET:</td>
               <td style="padding:8px; text-align:right; color:${netColor2};">UGX ${grandNet.toLocaleString()}</td>
             </tr>
@@ -8239,115 +8326,147 @@ async function loadCashierReport() {
   }
 }
 
-window.printCashierReport = function(start, end, cashierLabel) {
+window.printCashierReport = function (start, end, cashierLabel) {
   const rpt = window._lastReportData || {};
   const txList = rpt.txList || [];
+  const shifts = rpt.shifts || [];
   const totalIncome = rpt.totalIncome || 0;
   const totalExpense = rpt.totalExpense || 0;
-  const grandNet = rpt.grandNet || 0;
 
-  const bizName = (document.getElementById("business-name-display")?.innerText ||
-    localStorage.getItem("jomish_biz_name") || "Jomish Business Suite").toUpperCase();
+  const bizName = (
+    document.getElementById("business-name-display")?.innerText ||
+    localStorage.getItem("jomish_biz_name") ||
+    "Jomish Business Suite"
+  ).toUpperCase();
   const bizLoc = localStorage.getItem("jomish_biz_location") || "";
   const bizTel = localStorage.getItem("jomish_biz_contact") || "";
 
-  // First and last transaction times
-  const firstTx = txList[0];
-  const lastTx = txList[txList.length - 1];
-  const fmtTime = (iso) => {
+  const fmtDT = (iso) => {
     if (!iso) return "—";
-    try { return new Date(iso).toLocaleTimeString("en-UG", { timeZone: "Africa/Kampala", hour: "2-digit", minute: "2-digit" }); }
-    catch(e) { return iso; }
+    try {
+      return new Date(iso).toLocaleString("en-UG", {
+        timeZone: "Africa/Kampala",
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+    } catch (_) {
+      return String(iso);
+    }
   };
-  const startTime = fmtTime(firstTx?.transaction_date);
-  const endTime = fmtTime(lastTx?.transaction_date);
+  const fmtT = (iso) => {
+    if (!iso) return "—";
+    try {
+      return new Date(iso).toLocaleTimeString("en-UG", {
+        timeZone: "Africa/Kampala",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+    } catch (_) {
+      return "";
+    }
+  };
+
+  let shiftNoStr = "All in Range";
+  let shiftTimeStr = `${fmtT(txList[0]?.transaction_date)} – ${fmtT(txList[txList.length - 1]?.transaction_date)}`;
+  let startCashRow = "";
+  if (shifts.length === 1) {
+    const s = shifts[0];
+    shiftNoStr = `#${s.id || s.shift_id} (${s.end_time ? "CLOSED" : "OPEN"})`;
+    shiftTimeStr = `${fmtDT(s.start_time)} – ${s.end_time ? fmtDT(s.end_time) : "ACTIVE"}`;
+    startCashRow = `<div class="row"><span>Start Cash:</span><span>UGX ${Number(s.start_cash || 0).toLocaleString()}</span></div>`;
+  } else if (shifts.length > 1) {
+    shiftNoStr = shifts.map((s) => `#${s.id || s.shift_id}`).join(", ");
+    const earliest = shifts[shifts.length - 1];
+    const latest = shifts[0];
+    shiftTimeStr = `${fmtDT(earliest.start_time)} – ${latest.end_time ? fmtDT(latest.end_time) : "ACTIVE"}`;
+  }
 
   const cashSales = rpt.cashSales || 0;
   const momoSales = rpt.momoSales || 0;
   const totalSales = rpt.totalSales || 0;
   const expenses = rpt.totalExpense || 0;
-  // Note: we use "Net Cash" instead of "End Cash" since there is no Start Cash for an arbitrary date range.
   const netCash = cashSales + totalIncome - expenses;
+
+  const txLedgerHtml = txList
+    .map((tx) => {
+      const isInc = tx.type === "INCOME" || tx.type === "FLOAT_IN" || tx.type === "CASH_IN";
+      const sign = isInc ? "+" : "-";
+      const rn = formatDocNo("RCPT", tx.receipt_no || tx.id);
+      const staff = escapeHtml(tx.cashier_name || "Staff");
+      const sTag = tx.shift_id ? ` [S#${tx.shift_id}]` : "";
+      const desc = escapeHtml((tx.description || tx.type || "—").slice(0, 34));
+      return `<tr>
+        <td style="padding:3px 0; border-bottom:1px dotted #999; font-size:8.5pt;">
+          <strong>${rn}${sTag}</strong> ${fmtT(tx.transaction_date)}<br>
+          <span>${staff}: ${desc}</span>
+        </td>
+        <td style="padding:3px 0; border-bottom:1px dotted #999; text-align:right; white-space:nowrap; font-size:8.5pt; font-weight:bold;">
+          ${sign}${Number(tx.amount || 0).toLocaleString()}
+        </td>
+      </tr>`;
+    })
+    .join("");
 
   const printHtml = `<!DOCTYPE html>
 <html>
 <head>
   <meta charset="UTF-8">
-  <title>Cashier Report</title>
+  <title>Cashier Statement</title>
   <style>
     @page { size: 80mm auto; margin: 3mm 2mm; }
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    body { font-family: 'Courier New', monospace; font-size: 11px; width: 76mm; color: #000; background: #fff; }
+    html, body { font-family: 'Courier New', Courier, monospace; font-size: 10pt; width: 76mm; height: auto !important; color: #000; background: #fff; }
     .center { text-align: center; }
-    .biz { font-size: 14px; font-weight: bold; text-transform: uppercase; letter-spacing: 1px; }
-    .sub { font-size: 10px; color: #444; margin-top: 1px; }
-    .divider { border-top: 1px dashed #888; margin: 5px 0; }
+    .biz { font-size: 13pt; font-weight: bold; text-transform: uppercase; letter-spacing: 0.5px; }
+    .sub { font-size: 8.5pt; color: #333; margin-top: 1px; }
+    .divider { border-top: 1px dashed #666; margin: 5px 0; }
     .divider-solid { border-top: 1px solid #000; margin: 5px 0; }
-    /* Flex row: left 50%, right 50% left-aligned, matching standard receipts exactly */
-    .row, .row-head, .total-row, .net-row {
-      display: flex;
-      margin: 2px 0;
-      font-size: 10pt;
-    }
-    .row { border-bottom: 1px dashed #888; }
-    .row-head { border-bottom: 1px dashed #888; font-weight: bold; }
-    .total-row { margin-top: 4px; font-weight: bold; font-size: 11pt; }
-    .net-row { border-top: 1px solid #000; margin-top: 4px; font-weight: bold; font-size: 12pt; padding-top: 2px; }
-    
-    .row span:first-child,
-    .row-head span:first-child,
-    .total-row span:first-child,
-    .net-row span:first-child { width: 50%; }
-    
-    .row span:last-child,
-    .row-head span:last-child,
-    .total-row span:last-child,
-    .net-row span:last-child { width: 50%; text-align: left; }
-    
-    .footer { text-align: center; font-size: 9pt; color: #555; margin-top: 10px; border-top: 1px dashed #888; padding-top: 6px; }
+    table { width: 100%; border-collapse: collapse; }
+    tr { break-inside: avoid; page-break-inside: avoid; }
+    .kv td { font-size: 9pt; padding: 1px 0; vertical-align: top; }
+    .kv td.val { text-align: right; }
+    .row { display: flex; margin: 2px 0; font-size: 9.5pt; }
+    .row span:first-child { width: 50%; }
+    .row span:last-child { width: 50%; text-align: right; }
+    .footer { text-align: center; font-size: 8.5pt; color: #444; margin-top: 8px; border-top: 1px dashed #666; padding-top: 6px; }
   </style>
 </head>
 <body>
   <div class="center">
-    <div class="biz">${bizName}</div>
-    ${bizLoc ? `<div class="sub">${bizLoc}</div>` : ""}
-    ${bizTel ? `<div class="sub">${bizTel}</div>` : ""}
+    <div class="biz">${escapeHtml(bizName)}</div>
+    ${bizLoc ? `<div class="sub">${escapeHtml(bizLoc)}</div>` : ""}
+    ${bizTel ? `<div class="sub">${escapeHtml(bizTel)}</div>` : ""}
   </div>
   <div class="divider"></div>
-  <div class="center" style="font-weight:bold;font-size:12px;">CASHIER REPORT</div>
-  <div style="font-size:10px; margin:3px 0;">
-    <div>Cashier: <strong>${cashierLabel}</strong></div>
-    <div>Date: ${start} to ${end}</div>
-    <div>Time: ${startTime} &ndash; ${endTime}</div>
-    <div>Records: ${txList.length}</div>
-  </div>
+  <div class="center" style="font-weight:bold;font-size:11.5pt;margin-bottom:4px;">CASHIER STATEMENT</div>
+  <table class="kv">
+    <tr><td>Shift #:</td><td class="val"><strong>${escapeHtml(shiftNoStr)}</strong></td></tr>
+    <tr><td>Cashier:</td><td class="val"><strong>${escapeHtml(cashierLabel)}</strong></td></tr>
+    <tr><td>Shift Time:</td><td class="val">${escapeHtml(shiftTimeStr)}</td></tr>
+    <tr><td>Period:</td><td class="val">${escapeHtml(start)} to ${escapeHtml(end)}</td></tr>
+    <tr><td>Records:</td><td class="val">${txList.length}</td></tr>
+  </table>
+  <div class="divider"></div>
+  ${startCashRow}
   <div class="row"><span>Cash Sales:</span><span>UGX ${cashSales.toLocaleString()}</span></div>
   <div class="row"><span>Mobile Money:</span><span>UGX ${momoSales.toLocaleString()}</span></div>
   <div class="row"><span>Total Sales:</span><span>UGX ${totalSales.toLocaleString()}</span></div>
   <div class="row"><span>Expenses Paid:</span><span>UGX ${expenses.toLocaleString()}</span></div>
+  <div class="divider-solid"></div>
+  <div class="row" style="font-weight:bold;font-size:11.5pt;"><span>Net Cash:</span><span>UGX ${netCash.toLocaleString()}</span></div>
   <div class="divider"></div>
-  <div class="row bold" style="font-size:13pt;"><span>Net Cash:</span><span>UGX ${netCash.toLocaleString()}</span></div>
+  <div style="font-weight:bold;font-size:9.5pt;margin-bottom:4px;">ALL SHIFT TRANSACTIONS (${txList.length})</div>
+  <table><tbody>${txLedgerHtml || '<tr><td colspan="2" style="text-align:center;padding:6px 0;font-size:8.5pt;">No transactions</td></tr>'}</tbody></table>
   <div class="footer">
-    <div>Printed: ${new Date().toLocaleString("en-UG", {timeZone:"Africa/Kampala"})}</div>
-    <div style="font-size:8px;font-style:italic;">Powered by Jomish Business Suite</div>
+    <div>Printed: ${new Date().toLocaleString("en-UG", { timeZone: "Africa/Kampala" })}</div>
+    <div style="font-size:7.5pt;font-style:italic;margin-top:2px;">Powered by Jomish Business Suite</div>
   </div>
 </body>
 </html>`;
 
-  // Use iframe to avoid double-print and popup blockers
-  let oldFrame = document.getElementById("print-iframe-report");
-  if (oldFrame) oldFrame.remove();
-  const iframe = document.createElement("iframe");
-  iframe.id = "print-iframe-report";
-  iframe.style.cssText = "position:absolute;width:0;height:0;border:none;left:-9999px;top:-9999px;";
-  document.body.appendChild(iframe);
-  const doc = iframe.contentWindow.document;
-  doc.open(); doc.write(printHtml); doc.close();
-  iframe.onload = () => {
-    iframe.contentWindow.focus();
-    iframe.contentWindow.print();
-    setTimeout(() => iframe.remove(), 2000);
-  };
+  _printHTMLQueue([printHtml]);
 };
 
 async function handleAddTx(e) {
@@ -15015,6 +15134,7 @@ function toggleSmeFinanceMode() {
   if (sme.classList.contains("active")) {
     sme.classList.remove("active");
     pos.classList.add("active");
+    pos.scrollTop = 0;
     const role = (USER_ROLE || "").toUpperCase();
     if (role === "TECH") {
       switchPOSView("tech");       // Tech → Tech Hub
@@ -15030,6 +15150,9 @@ function toggleSmeFinanceMode() {
   } else {
     pos.classList.remove("active");
     sme.classList.add("active");
+    sme.scrollTop = 0;
+    document.documentElement.scrollTop = 0;
+    document.body.scrollTop = 0;
     const _role = (USER_ROLE || localStorage.getItem("jomish_role") || "").toUpperCase();
     const canSeeInvoices = ["CEO", "MANAGER", "SUPERVISOR", "ADMIN", "TECH"].includes(_role) || USER_NAME === "System Technician";
     const btnInv = document.getElementById("btn-sme-invoices");

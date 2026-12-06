@@ -4272,6 +4272,7 @@ app.post("/api/pos/shift-preview", authenticateToken, (req, res) => {
           const summary = await computeShiftSummary(openShift.start_time, null, openShift.start_cash, countedCash, cashierId);
           res.json({
             preview: true,
+            shift_id: openShift.id,
             start_time: openShift.start_time,
             cashier_name: req.user.name || "Cashier",
             ...summary
@@ -4385,12 +4386,30 @@ app.post("/api/pos/end-shift", authenticateToken, (req, res) => {
           // Close any lingering open shifts for THIS cashier only
           await new Promise((r) => db.run("UPDATE cashier_shifts SET status = 'CLOSED', end_time = COALESCE(end_time, ?) WHERE cashier_id = ? AND status = 'OPEN'", [endTimeNow, cashierId], r));
 
+          // Fetch all transactions that occurred during this shift (across all staff) for the shift statement
+          const startIsoStr = startTime instanceof Date ? startTime.toISOString() : String(startTime || "");
+          const shiftTxs = await new Promise((resolve) => {
+            db.all(
+              `SELECT t.id, t.transaction_date, t.amount, t.type, t.description, t.payment_status, t.recorded_by,
+                      CASE WHEN t.recorded_by = 9999 THEN 'System Technician' ELSE COALESCE(NULLIF(e.nickname,''), e.first_name || ' ' || e.last_name) END AS cashier_name,
+                      COALESCE(t.receipt_no, t.id) AS receipt_no
+               FROM transactions t
+               LEFT JOIN employees e ON t.recorded_by = e.id
+               WHERE t.transaction_date >= ? AND t.transaction_date <= ?
+               ORDER BY t.transaction_date ASC, t.id ASC`,
+              [startIsoStr, endTimeNow],
+              (txErr, rows) => resolve(txErr ? [] : (rows || []))
+            );
+          });
+
           emitToTenant(getSchema(), "db_updated", { module: "shifts" });
 
           res.json({
+            shift_id: shiftId,
             start_time: startTime,
             end_time: endTimeNow,
             cashier_name: req.user.name || "Cashier",
+            transactions: shiftTxs,
             ...summary
           });
         } catch (procErr) {
@@ -4702,17 +4721,71 @@ app.get("/api/pos_orders/tx/:transaction_id", authenticateToken, (req, res) => {
 app.get("/api/reports/sme-cashier", authenticateToken, (req, res) => {
   const schema = req.tenantSchema || getSchema();
   asyncLocalStorage.run(schema, () => {
-    const { start_date, end_date, cashier_id } = req.query;
+    const { start_date, end_date, cashier_id, shift_id } = req.query;
     if (!start_date || !end_date)
       return res.status(400).json({ error: "Start and end dates required" });
 
     // Convert user-supplied local Uganda dates (UTC+3) to ISO bounds
     const { startIso, endIso } = getUgandaDateRangeIso(start_date, end_date);
 
-    // ── 1. POS orders: aggregate income/sales totals grouped by cashier_id
-    const posParams = cashier_id ? [startIso, endIso, cashier_id] : [startIso, endIso];
-    const posFilter = cashier_id ? " AND po.cashier_id = ?" : "";
-    const posSql = `
+    // Fetch all cashier_shifts overlapping the requested date window (for dropdown & shift context)
+    const allShiftParams = [endIso, startIso];
+    let allShiftSql = `
+      SELECT cs.*,
+             CASE WHEN cs.cashier_id = 9999 THEN 'System Technician' ELSE COALESCE(NULLIF(e.nickname,''), e.first_name || ' ' || e.last_name) END AS cashier_name
+      FROM cashier_shifts cs
+      LEFT JOIN employees e ON cs.cashier_id = e.id
+      WHERE cs.start_time <= ? AND COALESCE(cs.end_time, CURRENT_TIMESTAMP) >= ?
+    `;
+    if (cashier_id) {
+      allShiftSql += ` AND cs.cashier_id = ?`;
+      allShiftParams.push(cashier_id);
+    }
+    allShiftSql += ` ORDER BY cs.start_time DESC, cs.id DESC`;
+
+    ensureCashierShiftsSchema(() => {
+      db.all(allShiftSql, allShiftParams, async (shiftErr, allMatchingShifts) => {
+        const availableShifts = shiftErr ? [] : (allMatchingShifts || []);
+        const targetShifts = shift_id
+          ? availableShifts.filter((s) => String(s.id) === String(shift_id))
+          : availableShifts;
+
+        // If specific shift(s) apply, query the full shift window(s) for ALL transactions on those shift(s)
+        const toIso = (d) => (d instanceof Date ? d.toISOString() : String(d || ""));
+        const nowIso = new Date().toISOString();
+        const shiftWindows = targetShifts.map((s) => ({
+          id: s.id,
+          cashier_id: s.cashier_id,
+          cashier_name: s.cashier_name || `Staff #${s.cashier_id}`,
+          start: toIso(s.start_time),
+          end: s.end_time ? toIso(s.end_time) : nowIso,
+          raw: s,
+        }));
+
+        // Populate live reconciliation totals for any OPEN shift in targetShifts
+        const enrichedShifts = await Promise.all(
+          availableShifts.map(async (s) => {
+            if (s.status === "OPEN" || s.total_sales === null || s.total_sales === undefined) {
+              const live = await computeShiftSummary(s.start_time, s.end_time || null, s.start_cash || 0, s.counted_cash ?? null, s.cashier_id);
+              return { ...s, ...live, shift_id: s.id };
+            }
+            return { ...s, shift_id: s.id };
+          })
+        );
+
+        const useShiftAllTx = shiftWindows.length > 0;
+        const makeWindowClause = (col) =>
+          shiftWindows.map(() => `(${col} >= ? AND ${col} <= ?)`).join(" OR ");
+        const windowParams = useShiftAllTx ? shiftWindows.flatMap((w) => [w.start, w.end]) : [];
+
+        // ── 1. POS orders: aggregate sales across exact shift window(s) (all staff on shift)
+        const posParams = useShiftAllTx
+          ? [...windowParams]
+          : (cashier_id ? [startIso, endIso, cashier_id] : [startIso, endIso]);
+        const posWhere = useShiftAllTx
+          ? `(${makeWindowClause("po.order_date")})`
+          : `po.order_date >= ? AND po.order_date <= ?${cashier_id ? " AND po.cashier_id = ?" : ""}`;
+        const posSql = `
     SELECT
       po.cashier_id,
       COUNT(po.id) as orders_count,
@@ -4735,95 +4808,129 @@ app.get("/api/reports/sme-cashier", authenticateToken, (req, res) => {
         ELSE po.total_amount
       END), 0) as total_income
     FROM pos_orders po
-    WHERE po.order_date >= ? AND po.order_date <= ?${posFilter}
+    WHERE ${posWhere}
     GROUP BY po.cashier_id
   `;
 
-    // ── 2. Transactions: expenses + manual income per cashier
-    const txParams = cashier_id ? [startIso, endIso, cashier_id] : [startIso, endIso];
-    const txFilter = cashier_id ? " AND tx.recorded_by = ?" : "";
-    const txSql = `
+        // ── 2. Transactions: expenses + manual income across exact shift window(s)
+        const txParams = useShiftAllTx
+          ? [...windowParams]
+          : (cashier_id ? [startIso, endIso, cashier_id] : [startIso, endIso]);
+        const txWhere = useShiftAllTx
+          ? `(${makeWindowClause("tx.transaction_date")})`
+          : `tx.transaction_date >= ? AND tx.transaction_date <= ?${cashier_id ? " AND tx.recorded_by = ?" : ""}`;
+        const txSql = `
     SELECT
       tx.recorded_by as cashier_id,
       COUNT(CASE WHEN tx.type = 'EXPENSE' THEN 1 END) as expense_count,
       COALESCE(SUM(CASE WHEN tx.type = 'EXPENSE' THEN tx.amount ELSE 0 END), 0) as total_expense,
       COALESCE(SUM(CASE WHEN tx.type = 'INCOME' AND tx.description NOT LIKE 'POS Sale%' AND tx.description NOT LIKE '%Opening Cash%' THEN tx.amount ELSE 0 END), 0) as manual_income
     FROM transactions tx
-    WHERE tx.transaction_date >= ? AND tx.transaction_date <= ?${txFilter}
+    WHERE ${txWhere}
     GROUP BY tx.recorded_by
   `;
 
-    // ── 3. Detail: all transactions in window for the transaction log
-    const detailParams = cashier_id ? [startIso, endIso, cashier_id] : [startIso, endIso];
-    const detailFilter = cashier_id ? " AND t.recorded_by = ?" : "";
-    const detailSql = `
+        // ── 3. Detail: ALL transactions on the matching shift(s) (NOT restricted to t.recorded_by = cashier_id when shift(s) exist)
+        const detailParams = useShiftAllTx
+          ? [...windowParams]
+          : (cashier_id ? [startIso, endIso, cashier_id] : [startIso, endIso]);
+        const detailWhere = useShiftAllTx
+          ? `(${makeWindowClause("t.transaction_date")})`
+          : `t.transaction_date >= ? AND t.transaction_date <= ?${cashier_id ? " AND t.recorded_by = ?" : ""}`;
+        const detailSql = `
     SELECT
-      t.id, t.transaction_date, t.amount, t.type, t.description, t.payment_status,
+      t.id, t.transaction_date, t.amount, t.type, t.description, t.payment_status, t.recorded_by,
       CASE WHEN t.recorded_by = 9999 THEN 'System Technician' ELSE COALESCE(NULLIF(e.nickname,''), e.first_name || ' ' || e.last_name) END AS cashier_name,
       COALESCE(t.receipt_no, t.id) AS receipt_no
     FROM transactions t
     LEFT JOIN employees e ON t.recorded_by = e.id
-    WHERE t.transaction_date >= ? AND t.transaction_date <= ?${detailFilter}
+    WHERE ${detailWhere}
     ORDER BY t.transaction_date ASC, t.id ASC
   `;
 
-    db.all(posSql, posParams, (err, posRows) => {
-      if (err) return res.status(500).json({ error: err.message });
-      db.all(txSql, txParams, (err2, txRows) => {
-        if (err2) return res.status(500).json({ error: err2.message });
-        db.all(detailSql, detailParams, (err3, detailRows) => {
-          if (err3) return res.status(500).json({ error: err3.message });
+        db.all(posSql, posParams, (err, posRows) => {
+          if (err) return res.status(500).json({ error: err.message });
+          db.all(txSql, txParams, (err2, txRows) => {
+            if (err2) return res.status(500).json({ error: err2.message });
+            db.all(detailSql, detailParams, (err3, detailRows) => {
+              if (err3) return res.status(500).json({ error: err3.message });
 
-          // Merge POS + transaction rows by cashier_id; resolve names from employees table
-          db.all("SELECT id, first_name, last_name, nickname, role FROM employees", [], (err4, emps) => {
-            const empMap = new Map((emps || []).map(e => [e.id, e]));
-            const summaryMap = new Map();
-
-            const getOrCreate = (cid) => {
-              const key = String(cid);
-              if (!summaryMap.has(key)) {
-                const emp = empMap.get(Number(cid));
-                let name = "System Technician";
-                if (Number(cid) !== 9999) {
-                  name = (emp && (emp.nickname || `${emp.first_name || ""} ${emp.last_name || ""}`.trim())) || `Staff #${cid}`;
-                }
-                summaryMap.set(key, {
-                  recorded_by: cid,
-                  cashier_name: name,
-                  income_count: 0,
-                  expense_count: 0,
-                  total_income: 0,
-                  total_expense: 0,
-                  cash_sales: 0,
-                  momo_sales: 0,
-                  total_sales: 0
-                });
+              // Tag each transaction with its shift_id / shift window; when shift windows exist, filter strictly to those windows
+              let finalDetails = detailRows || [];
+              if (shiftWindows.length > 0) {
+                finalDetails = finalDetails.reduce((acc, row) => {
+                  const txIso = toIso(row.transaction_date);
+                  const matched = shiftWindows.find((w) => txIso >= w.start && txIso <= w.end);
+                  if (matched) {
+                    acc.push({
+                      ...row,
+                      shift_id: matched.id,
+                      shift_start: matched.start,
+                      shift_end: matched.raw.end_time ? matched.end : null,
+                      shift_cashier: matched.cashier_name,
+                    });
+                  }
+                  return acc;
+                }, []);
               }
-              return summaryMap.get(key);
-            };
 
-            (posRows || []).forEach(p => {
-              if (p.cashier_id == null) return;
-              const s = getOrCreate(p.cashier_id);
-              s.income_count += Number(p.income_count || 0);
-              s.total_income += Number(p.total_income || 0);
-              s.cash_sales   += Number(p.cash_sales   || 0);
-              s.momo_sales   += Number(p.momo_sales   || 0);
-              s.total_sales  += Number(p.total_sales  || 0);
+              // Merge POS + transaction rows by cashier_id; resolve names from employees table
+              db.all("SELECT id, first_name, last_name, nickname, role FROM employees", [], (err4, emps) => {
+                const empMap = new Map((emps || []).map(e => [e.id, e]));
+                const summaryMap = new Map();
+
+                const getOrCreate = (cid) => {
+                  const key = String(cid);
+                  if (!summaryMap.has(key)) {
+                    const emp = empMap.get(Number(cid));
+                    let name = "System Technician";
+                    if (Number(cid) !== 9999) {
+                      name = (emp && (emp.nickname || `${emp.first_name || ""} ${emp.last_name || ""}`.trim())) || `Staff #${cid}`;
+                    }
+                    summaryMap.set(key, {
+                      recorded_by: cid,
+                      cashier_name: name,
+                      income_count: 0,
+                      expense_count: 0,
+                      total_income: 0,
+                      total_expense: 0,
+                      cash_sales: 0,
+                      momo_sales: 0,
+                      total_sales: 0
+                    });
+                  }
+                  return summaryMap.get(key);
+                };
+
+                (posRows || []).forEach(p => {
+                  if (p.cashier_id == null) return;
+                  const s = getOrCreate(p.cashier_id);
+                  s.income_count += Number(p.income_count || 0);
+                  s.total_income += Number(p.total_income || 0);
+                  s.cash_sales   += Number(p.cash_sales   || 0);
+                  s.momo_sales   += Number(p.momo_sales   || 0);
+                  s.total_sales  += Number(p.total_sales  || 0);
+                });
+
+                (txRows || []).forEach(t => {
+                  if (t.cashier_id == null) return;
+                  const s = getOrCreate(t.cashier_id);
+                  s.expense_count += Number(t.expense_count || 0);
+                  s.total_expense += Number(t.total_expense || 0);
+                  s.total_income  += Number(t.manual_income || 0);
+                });
+
+                const reports = Array.from(summaryMap.values())
+                  .sort((a, b) => b.total_income - a.total_income);
+
+                res.json({
+                  reports,
+                  transactions: finalDetails,
+                  shifts: enrichedShifts,
+                  selected_shifts: targetShifts.map((s) => s.id),
+                });
+              });
             });
-
-            (txRows || []).forEach(t => {
-              if (t.cashier_id == null) return;
-              const s = getOrCreate(t.cashier_id);
-              s.expense_count += Number(t.expense_count || 0);
-              s.total_expense += Number(t.total_expense || 0);
-              s.total_income  += Number(t.manual_income || 0);
-            });
-
-            const reports = Array.from(summaryMap.values())
-              .sort((a, b) => b.total_income - a.total_income);
-
-            res.json({ reports, transactions: detailRows || [] });
           });
         });
       });

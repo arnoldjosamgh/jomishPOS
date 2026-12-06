@@ -121,7 +121,7 @@
     <link rel="stylesheet" href="style.css?v=18">
     <link rel="stylesheet" href="premium-theme.css?v=6">
     <link rel="stylesheet" href="skeu-patch.css?v=6">
-    <link rel="stylesheet" href="liquid-glass.css?v=1">
+    <link rel="stylesheet" href="liquid-glass.css?v=2">
     <script src="kiosk-lock.js"></script>
     <script defer src="lib/socket.io.js"></script>
     <script defer src="lib/jspdf.umd.min.js"></script>
@@ -245,15 +245,19 @@
                 </div>
 
                 <div id="sme-view-reports" class="table-container" style="display:none;">
-                    <div style="display:flex; gap:10px; margin-bottom: 15px; align-items: center;">
+                    <div style="display:flex; gap:10px; margin-bottom: 15px; align-items: center; flex-wrap:wrap;">
                         <label>Start:</label>
                         <input type="date" id="report-start-date" style="padding:8px; border-radius:6px; border:1px solid var(--border); background:var(--surface); color:var(--text);">
                         <label>End:</label>
                         <input type="date" id="report-end-date" style="padding:8px; border-radius:6px; border:1px solid var(--border); background:var(--surface); color:var(--text);">
                         <label>Cashier:</label>
-                        <select id="report-cashier-select" style="padding:8px; border-radius:6px; border:1px solid var(--border); background:var(--surface); color:var(--text);">
+                        <select id="report-cashier-select" onchange="if(document.getElementById('report-shift-select'))document.getElementById('report-shift-select').value=''; loadCashierReport();" style="padding:8px; border-radius:6px; border:1px solid var(--border); background:var(--surface); color:var(--text);">
                             <option value="">All Cashiers</option>
                             <!-- Populated dynamically -->
+                        </select>
+                        <label>Shift:</label>
+                        <select id="report-shift-select" onchange="loadCashierReport();" style="padding:8px; border-radius:6px; border:1px solid var(--border); background:var(--surface); color:var(--text); min-width:190px;">
+                            <option value="">All Shifts in Range</option>
                         </select>
                         <button class="primary-btn" onclick="loadCashierReport()">Generate Report</button>
                     </div>
@@ -1788,7 +1792,7 @@
         </div>
     </div>
     <script src="offline-db.js?v=3"></script>
-    <script src="liquid-glass.js?v=1"></script>
-    <script src="app.js?v=55"></script>
+    <script src="liquid-glass.js?v=2"></script>
+    <script src="app.js?v=56"></script>
 </body>
 </html>

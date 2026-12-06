@@ -135,10 +135,17 @@
         return;
       }
 
-      // Ensure active tab is visible inside scrollable mobile docks
-      try {
-        active.scrollIntoView({ inline: "nearest", block: "nearest", behavior: "smooth" });
-      } catch (_) {}
+      // Horizontally keep active tab visible inside scrollable docks WITHOUT
+      // scrolling ancestor containers vertically (scrollIntoView can push views down).
+      if (dock.scrollWidth > dock.clientWidth + 2) {
+        const leftEdge = active.offsetLeft - 8;
+        const rightEdge = active.offsetLeft + active.offsetWidth + 8;
+        if (leftEdge < dock.scrollLeft) {
+          dock.scrollTo({ left: Math.max(0, leftEdge), behavior: "smooth" });
+        } else if (rightEdge > dock.scrollLeft + dock.clientWidth) {
+          dock.scrollTo({ left: rightEdge - dock.clientWidth, behavior: "smooth" });
+        }
+      }
 
       if (!state.rafId) {
         state.lastTime = performance.now();
