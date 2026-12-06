@@ -6398,27 +6398,10 @@ window.printEndShiftReport = function(report) {
     diffColor = "#dc2626";
   }
   
-  const shiftTxs = Array.isArray(report.transactions) ? report.transactions : [];
   const fmtShiftTime = (iso) => {
     if (!iso) return "—";
     try { return new Date(iso).toLocaleString("en-UG", { timeZone: "Africa/Kampala" }); } catch (_) { return String(iso); }
   };
-  const fmtShortTime = (iso) => {
-    if (!iso) return "—";
-    try { return new Date(iso).toLocaleTimeString("en-UG", { timeZone: "Africa/Kampala", hour: "2-digit", minute: "2-digit" }); } catch (_) { return ""; }
-  };
-  const shiftTxRows = shiftTxs.map((tx) => {
-    const isInc = tx.type === "INCOME" || tx.type === "FLOAT_IN" || tx.type === "CASH_IN";
-    const sign = isInc ? "+" : "-";
-    const rn = formatDocNo("RCPT", tx.receipt_no || tx.id);
-    const waiter = tx.served_by ? `Waiter: ${escapeHtml(tx.served_by)} | ` : "";
-    const staff = escapeHtml(tx.cashier_name || "Staff");
-    const desc = escapeHtml((tx.description || tx.type || "").slice(0, 32));
-    return `<tr>
-      <td style="padding:2px 0;font-size:8.5pt;"><strong>${rn}</strong> ${fmtShortTime(tx.transaction_date)}<br><span style="color:#444;">${waiter}${staff}: ${desc}</span></td>
-      <td style="padding:2px 0;text-align:right;white-space:nowrap;font-size:8.5pt;font-weight:bold;">${sign}${Number(tx.amount || 0).toLocaleString()}</td>
-    </tr>`;
-  }).join("");
 
   const html = `
     <!DOCTYPE html>
@@ -6435,8 +6418,6 @@ window.printEndShiftReport = function(report) {
           .row > span:first-child { width: 50%; }
           .row > span:last-child { width: 50%; text-align: left; }
           .divider { border-top: 1px dashed #000; margin: 6px 0; }
-          table { width: 100%; border-collapse: collapse; }
-          tr { break-inside: avoid; page-break-inside: avoid; }
         </style>
       </head>
       <body>
@@ -6445,7 +6426,7 @@ window.printEndShiftReport = function(report) {
         ${report.shift_id ? `<div class="row"><span>Shift #:</span><span class="bold">#${report.shift_id}</span></div>` : ""}
         <div class="row"><span>Cashier:</span><span class="bold">${escapeHtml(report.cashier_name)}</span></div>
         <div class="row"><span>Started:</span><span>${fmtShiftTime(report.start_time)}</span></div>
-        <div class="row"><span>Ended:</span><span>${fmtShiftTime(report.end_time)}</span></div>
+        <div class="row"><span>Ended:</span><span>${report.end_time ? fmtShiftTime(report.end_time) : "ACTIVE"}</span></div>
         <div class="divider"></div>
         <div style="font-weight:bold; font-size:10.5pt; margin-bottom:5px;">CASH DRAWER RECONCILIATION</div>
         <div class="row"><span>Starting Capital:</span><span>UGX ${(report.start_cash || 0).toLocaleString()}</span></div>
@@ -6468,10 +6449,6 @@ window.printEndShiftReport = function(report) {
         ${Number(report.income_transactions || 0) > 0 ? `<div class="row"><span>Income Transactions:</span><span>UGX ${Number(report.income_transactions).toLocaleString()}</span></div>` : ""}
         ${report.invoice_collected ? `<div class="row"><span>Invoices/COD Paid:</span><span>UGX ${Number(report.invoice_collected).toLocaleString()}</span></div>` : ''}
         ${report.discount_amount ? `<div class="row" style="font-weight:bold;"><span>(-) Discounts Given:</span><span>-UGX ${Number(report.discount_amount).toLocaleString()}</span></div>` : ''}
-        ${shiftTxs.length > 0 ? `
-        <div class="divider"></div>
-        <div style="font-weight:bold; margin-bottom:4px;">SHIFT TRANSACTIONS (${shiftTxs.length})</div>
-        <table><tbody>${shiftTxRows}</tbody></table>` : ""}
         <div class="divider"></div>
         <div class="center" style="margin-top: 16px;">Cashier: ____________________</div>
         <div class="center" style="margin-top: 12px;">Supervisor: _________________</div>
@@ -8213,35 +8190,61 @@ async function loadCashierReport() {
       return;
     }
 
+    window._lastShiftsList = shifts;
+
     detailContainer.innerHTML = `
       <div style="margin-top:8px; margin-bottom:10px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
         <h3 style="margin:0; font-size:1rem; color:var(--text);">
           <i class="fa-solid fa-business-time"></i> Shifts (${shifts.length})
         </h3>
       </div>
-      <div style="display:grid; grid-template-columns:repeat(auto-fill, minmax(290px, 1fr)); gap:12px;">
+      <div style="display:grid; grid-template-columns:repeat(auto-fill, minmax(310px, 1fr)); gap:12px;">
         ${shifts
-          .map((s) => {
+          .map((s, idx) => {
             const sid = s.id || s.shift_id;
             const isOpen = !s.end_time || s.status === "OPEN";
             const statusLabel = isOpen ? "ACTIVE" : "CLOSED";
             const badgeBg = isOpen ? "rgba(16,185,129,0.16)" : "rgba(100,116,139,0.18)";
             const badgeColor = isOpen ? "#10b981" : "var(--text-muted)";
+            const startCash = Number(s.start_cash || 0);
+            const cashSales = Number(s.cash_sales || 0);
+            const momoSales = Number(s.momo_sales || 0);
+            const manualInc = Number(s.income_transactions || 0);
+            const cashIn = Number(s.cash_in || 0);
+            const expenses = Number(s.expenses || 0);
+            const totalSales = Number(s.total_sales || 0);
+            const endCash = Number(s.end_cash ?? (startCash + cashSales + manualInc + cashIn - expenses));
+            const counted = s.counted_cash !== null && s.counted_cash !== undefined ? Number(s.counted_cash) : null;
+            const diff = Number(s.difference || 0);
+            const diffColor = diff > 0 ? "#2563eb" : diff < 0 ? "#ef4444" : "#10b981";
+            const diffText = isOpen ? "Pending Close" : diff === 0 ? "BALANCED" : diff > 0 ? `+UGX ${diff.toLocaleString()}` : `-UGX ${Math.abs(diff).toLocaleString()}`;
             return `<div
               style="text-align:left; padding:14px 16px; border-radius:12px; border:1px solid ${isOpen ? "rgba(16,185,129,0.35)" : "var(--border)"}; background:var(--surface); color:var(--text); display:flex; flex-direction:column; gap:6px;">
               <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; width:100%;">
                 <strong style="color:var(--primary); font-size:1rem;">Shift #${sid}</strong>
-                <span style="font-size:0.72rem; font-weight:800; letter-spacing:0.4px; padding:3px 10px; border-radius:999px; background:${badgeBg}; color:${badgeColor};">${statusLabel}</span>
+                <div style="display:flex; align-items:center; gap:6px;">
+                  <span style="font-size:0.72rem; font-weight:800; letter-spacing:0.4px; padding:3px 10px; border-radius:999px; background:${badgeBg}; color:${badgeColor};">${statusLabel}</span>
+                  <button type="button" onclick="printShiftBalanceCard(${idx})" class="secondary-btn" style="padding:3px 9px; font-size:0.74rem;" title="Print Shift Balance Statement">
+                    <i class="fa-solid fa-print"></i> Print
+                  </button>
+                </div>
               </div>
               <div style="font-size:0.88rem;">Cashier: <strong>${escapeHtml(s.cashier_name || "Cashier")}</strong></div>
               <div style="font-size:0.8rem; color:var(--text-muted);">
                 <div>Started: <strong>${formatDisplayDate(s.start_time, true)}</strong></div>
                 <div>Ended: <strong>${s.end_time ? formatDisplayDate(s.end_time, true) : "ACTIVE"}</strong></div>
               </div>
-              <div style="display:flex; justify-content:space-between; align-items:center; border-top:1px solid var(--border); padding-top:8px; margin-top:2px; font-size:0.82rem; width:100%;">
-                <span>Start: <strong>UGX ${Number(s.start_cash || 0).toLocaleString()}</strong></span>
-                <span>Sales: <strong style="color:#10b981;">UGX ${Number(s.total_sales || 0).toLocaleString()}</strong></span>
+              <div style="border-top:1px solid var(--border); padding-top:8px; margin-top:2px; font-size:0.81rem; display:grid; grid-template-columns:1fr 1fr; gap:4px 10px;">
+                <span>Start Cash: <strong>UGX ${startCash.toLocaleString()}</strong></span>
+                <span>Cash Sales: <strong style="color:#10b981;">UGX ${cashSales.toLocaleString()}</strong></span>
+                <span>Mobile Money: <strong style="color:#8b5cf6;">UGX ${momoSales.toLocaleString()}</strong></span>
+                <span>Income / Float: <strong>UGX ${(manualInc + cashIn).toLocaleString()}</strong></span>
+                <span>Expenses: <strong style="color:#ef4444;">-UGX ${expenses.toLocaleString()}</strong></span>
+                <span>Total Sales: <strong>UGX ${totalSales.toLocaleString()}</strong></span>
+                <span>Expected Cash: <strong>UGX ${endCash.toLocaleString()}</strong></span>
+                <span>${counted !== null ? `Counted: <strong>UGX ${counted.toLocaleString()}</strong>` : `Reconciliation: <strong style="color:${diffColor};">${diffText}</strong>`}</span>
               </div>
+              ${counted !== null ? `<div style="font-size:0.8rem; text-align:right; color:${diffColor}; font-weight:700;">Reconciliation: ${diffText}</div>` : ""}
             </div>`;
           })
           .join("")}
@@ -8252,6 +8255,29 @@ async function loadCashierReport() {
     showToast("Error fetching report data.", "error");
   }
 }
+
+window.printShiftBalanceCard = function (idx) {
+  const s = (window._lastShiftsList || [])[idx];
+  if (!s || typeof window.printEndShiftReport !== "function") return;
+  window.printEndShiftReport({
+    shift_id: s.id || s.shift_id,
+    cashier_name: s.cashier_name || "Cashier",
+    start_time: s.start_time,
+    end_time: s.end_time,
+    start_cash: Number(s.start_cash || 0),
+    cash_sales: Number(s.cash_sales || 0),
+    momo_sales: Number(s.momo_sales || 0),
+    total_sales: Number(s.total_sales || 0),
+    expenses: Number(s.expenses || 0),
+    cash_in: Number(s.cash_in || 0),
+    income_transactions: Number(s.income_transactions || 0),
+    discount_amount: Number(s.discount_amount || 0),
+    invoice_collected: Number(s.invoice_collected || 0),
+    end_cash: Number(s.end_cash || 0),
+    counted_cash: s.counted_cash !== null && s.counted_cash !== undefined ? Number(s.counted_cash) : Number(s.end_cash || 0),
+    difference: Number(s.difference || 0),
+  });
+};
 
 window.printCashierReport = function (start, end, cashierLabel) {
   const rpt = window._lastReportData || {};
@@ -8395,10 +8421,6 @@ window.printCashierReport = function (start, end, cashierLabel) {
   <div class="row"><span>Expenses Paid:</span><span>UGX ${expenses.toLocaleString()}</span></div>
   <div class="divider-solid"></div>
   <div class="row" style="font-weight:bold;font-size:11.5pt;"><span>Net Cash:</span><span>UGX ${netCash.toLocaleString()}</span></div>
-  ${waiterSummaryHtml}
-  <div class="divider"></div>
-  <div style="font-weight:bold;font-size:9.5pt;margin-bottom:4px;">ALL SHIFT TRANSACTIONS (${txList.length})</div>
-  <table><tbody>${txLedgerHtml || '<tr><td colspan="2" style="text-align:center;padding:6px 0;font-size:8.5pt;">No transactions</td></tr>'}</tbody></table>
   <div class="footer">
     <div>Printed: ${new Date().toLocaleString("en-UG", { timeZone: "Africa/Kampala" })}</div>
     <div style="font-size:7.5pt;font-style:italic;margin-top:2px;">Powered by Jomish Business Suite</div>

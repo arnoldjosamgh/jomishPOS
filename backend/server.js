@@ -4407,25 +4407,6 @@ app.post("/api/pos/end-shift", authenticateToken, (req, res) => {
           // Close any lingering open shifts for THIS cashier only
           await new Promise((r) => db.run("UPDATE cashier_shifts SET status = 'CLOSED', end_time = COALESCE(end_time, ?) WHERE cashier_id = ? AND status = 'OPEN'", [endTimeNow, cashierId], r));
 
-          // Fetch all transactions that occurred during this shift (across all staff & waiters) for the shift statement
-          const startIsoStr = startTime instanceof Date ? startTime.toISOString() : String(startTime || "");
-          const shiftTxs = await new Promise((resolve) => {
-            db.all(
-              `SELECT t.id, t.transaction_date, t.amount, t.type, t.description, t.payment_status, t.recorded_by,
-                      CASE WHEN t.recorded_by = 9999 THEN 'System Technician' ELSE COALESCE(NULLIF(e.nickname,''), e.first_name || ' ' || e.last_name) END AS cashier_name,
-                      COALESCE(NULLIF(TRIM(p.served_by), ''), NULLIF(TRIM(ew.nickname), ''), NULLIF(TRIM(ew.first_name || ' ' || ew.last_name), ''), '') AS served_by,
-                      COALESCE(t.receipt_no, t.id) AS receipt_no
-               FROM transactions t
-               LEFT JOIN employees e ON t.recorded_by = e.id
-               LEFT JOIN pos_orders p ON p.transaction_id = t.id
-               LEFT JOIN employees ew ON p.waiter_id = ew.id
-               WHERE t.transaction_date >= ? AND t.transaction_date <= ?
-               ORDER BY t.transaction_date ASC, t.id ASC`,
-              [startIsoStr, endTimeNow],
-              (txErr, rows) => resolve(txErr ? [] : (rows || []))
-            );
-          });
-
           emitToTenant(getSchema(), "db_updated", { module: "shifts" });
 
           res.json({
@@ -4433,7 +4414,6 @@ app.post("/api/pos/end-shift", authenticateToken, (req, res) => {
             start_time: startTime,
             end_time: endTimeNow,
             cashier_name: req.user.name || "Cashier",
-            transactions: shiftTxs,
             ...summary
           });
         } catch (procErr) {
@@ -4904,7 +4884,8 @@ app.get("/api/reports/sme-cashier", authenticateToken, (req, res) => {
 
     const allShiftParams = [endIso, startIso];
     let allShiftSql = `
-      SELECT cs.id, cs.cashier_id, cs.start_time, cs.end_time, cs.start_cash, cs.counted_cash, cs.total_sales, cs.status,
+      SELECT cs.id, cs.cashier_id, cs.start_time, cs.end_time, cs.start_cash, cs.end_cash, cs.counted_cash, cs.difference,
+             cs.cash_sales, cs.momo_sales, cs.total_sales, cs.expenses, cs.cash_in, cs.income_transactions, cs.discount_amount, cs.invoice_collected, cs.status,
              CASE WHEN cs.cashier_id = 9999 THEN 'System Technician' ELSE COALESCE(NULLIF(e.nickname,''), e.first_name || ' ' || e.last_name) END AS cashier_name
       FROM cashier_shifts cs
       LEFT JOIN employees e ON cs.cashier_id = e.id
@@ -4920,23 +4901,13 @@ app.get("/api/reports/sme-cashier", authenticateToken, (req, res) => {
       db.all(allShiftSql, allShiftParams, async (shiftErr, allMatchingShifts) => {
         if (shiftErr) return res.status(500).json({ error: shiftErr.message });
         const availableShifts = allMatchingShifts || [];
-        const toIso = (d) => (d instanceof Date ? d.toISOString() : String(d || ""));
 
-        // Minimal DB work: closed shifts already store total_sales; only OPEN shifts run 1 tiny aggregate
+        // Closed shifts already store all balances on cashier_shifts; only OPEN shifts compute live balances
         const enrichedShifts = await Promise.all(
           availableShifts.map(async (s) => {
-            if ((s.status === "OPEN" || !s.end_time) && (s.total_sales === null || s.total_sales === undefined || Number(s.total_sales) === 0)) {
-              const sStart = toIso(s.start_time);
-              const openSales = sStart
-                ? await new Promise((resolve) => {
-                    db.get(
-                      "SELECT COALESCE(SUM(total_amount), 0) AS total_sales FROM pos_orders WHERE order_date >= ?",
-                      [sStart],
-                      (e, row) => resolve(e ? 0 : Number(row?.total_sales || 0))
-                    );
-                  })
-                : 0;
-              return { ...s, shift_id: s.id, total_sales: openSales };
+            if (s.status === "OPEN" || !s.end_time) {
+              const live = await computeShiftSummary(s.start_time, null, s.start_cash || 0, s.counted_cash ?? null, s.cashier_id);
+              return { ...s, ...live, shift_id: s.id };
             }
             return { ...s, shift_id: s.id };
           })
