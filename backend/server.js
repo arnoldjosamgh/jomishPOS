@@ -4539,6 +4539,18 @@ function canUserAdjustPendingOrder(user, order) {
   );
 }
 
+function canUserCancelPendingOrder(user) {
+  const role = String(user?.role || "").trim().toUpperCase();
+  const is000Admin = Boolean(user?.prefix && String(user.prefix).endsWith("000"));
+  return Boolean(
+    ["ADMIN", "SUPERVISOR", "CEO", "TECH"].includes(role) ||
+      role.includes("ADMIN") ||
+      role.includes("SUPERVISOR") ||
+      is000Admin ||
+      user?.name === "System Technician"
+  );
+}
+
 // Update items of an unpaid pending POS order (reverts stock delta when quantities are reduced)
 app.put("/api/pos_orders/:id/items", authenticateToken, async (req, res) => {
   const currentSchema = req.tenantSchema || (await resolveTenantSchema(req.user, req)) || getSchema();
@@ -4758,8 +4770,8 @@ app.post("/api/pos_orders/:id/cancel", authenticateToken, async (req, res) => {
           throw err;
         }
 
-        if (!canUserAdjustPendingOrder(req.user, order)) {
-          const err = new Error("Forbidden: You do not have permission to cancel this order.");
+        if (!canUserCancelPendingOrder(req.user)) {
+          const err = new Error("Forbidden: Only Admin or Supervisor can cancel orders.");
           err.statusCode = 403;
           throw err;
         }

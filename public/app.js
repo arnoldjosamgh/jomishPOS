@@ -4399,6 +4399,18 @@ function _canAdjustPendingOrderObj(order) {
   );
 }
 
+function _canCancelPendingOrder() {
+  const _role = (USER_ROLE || localStorage.getItem("jomish_role") || "").trim().toUpperCase();
+  const _prefix = String(localStorage.getItem("jomish_prefix") || "");
+  return Boolean(
+    ["ADMIN", "SUPERVISOR", "CEO", "TECH"].includes(_role) ||
+      _role.includes("ADMIN") ||
+      _role.includes("SUPERVISOR") ||
+      _prefix.endsWith("000") ||
+      (typeof USER_NAME !== "undefined" && USER_NAME === "System Technician")
+  );
+}
+
 function updateCartQty(id, delta) {
   const item = posCart.find((i) => i.id === id);
   if (!item) return;
@@ -13773,7 +13785,7 @@ function _renderPendingOrders(deliveries, currentQuery = "") {
               style="background:var(--surface); color:var(--text); border:1px solid var(--border); padding:10px 14px; border-radius:6px; cursor:pointer; font-weight:600; white-space:nowrap;">
               <i class="fa-solid fa-pen-to-square"></i> Edit Order
             </button>
-            ${_canAdjustPendingOrderObj(d) ? `<button onclick="cancelPendingOrder(${d.pos_order_id}, ${d.transaction_id || 0})"
+            ${_canCancelPendingOrder() ? `<button onclick="cancelPendingOrder(${d.pos_order_id}, ${d.transaction_id || 0})"
               style="background:rgba(239,68,68,0.12); color:#ef4444; border:1px solid rgba(239,68,68,0.35); padding:10px 14px; border-radius:6px; cursor:pointer; font-weight:600; white-space:nowrap;" title="Cancel unpaid order and restore stock">
               <i class="fa-solid fa-trash-can"></i> Cancel Order
             </button>` : ''}
@@ -14267,6 +14279,7 @@ function _showEditOrderBanner(posOrderId, order) {
 
   const invLabel = formatDocNo("INV", order.invoice_number || posOrderId);
   const canAdjust = _canAdjustPendingOrderObj(order);
+  const canCancel = _canCancelPendingOrder();
 
   const banner = document.createElement('div');
   banner.id = 'edit-order-banner';
@@ -14276,7 +14289,7 @@ function _showEditOrderBanner(posOrderId, order) {
     <button onclick="submitWaiterOrder()" id="btn-save-edit-order" style="background:#16a34a;color:#fff;border:none;padding:6px 14px;border-radius:6px;font-weight:700;cursor:pointer;font-size:0.82rem;">
       <i class="fa-solid fa-floppy-disk"></i> Save & Print Token
     </button>
-    ${canAdjust ? `<button onclick="cancelPendingOrder(${posOrderId}, ${order.transaction_id || 0})" style="background:#991b1b;color:#fff;border:none;padding:6px 12px;border-radius:6px;font-weight:700;cursor:pointer;font-size:0.82rem;" title="Cancel this unpaid order and restore stock">
+    ${canCancel ? `<button onclick="cancelPendingOrder(${posOrderId}, ${order.transaction_id || 0})" style="background:#991b1b;color:#fff;border:none;padding:6px 12px;border-radius:6px;font-weight:700;cursor:pointer;font-size:0.82rem;" title="Cancel this unpaid order and restore stock">
       <i class="fa-solid fa-trash-can"></i> Cancel Order
     </button>` : ''}
     <button onclick="cancelEditOrder()" style="background:#334155;color:#fff;border:none;padding:6px 12px;border-radius:6px;font-weight:700;cursor:pointer;font-size:0.82rem;">
@@ -14284,9 +14297,11 @@ function _showEditOrderBanner(posOrderId, order) {
     </button>
   `;
 
-  const adminBadge = canAdjust
+  const adminBadge = canCancel
     ? `<span style="background:#000;color:#fcd34d;padding:2px 8px;border-radius:10px;font-size:0.75rem;margin-left:6px;"><i class="fa-solid fa-shield-halved"></i> Can reduce, remove &amp; cancel (reverts stock)</span>`
-    : `<span style="background:rgba(0,0,0,0.12);color:#000;padding:2px 8px;border-radius:10px;font-size:0.75rem;margin-left:6px;"><i class="fa-solid fa-lock"></i> Staff (Additions only)</span>`;
+    : canAdjust
+      ? `<span style="background:#000;color:#fcd34d;padding:2px 8px;border-radius:10px;font-size:0.75rem;margin-left:6px;"><i class="fa-solid fa-pen"></i> Can adjust quantities (reverts stock)</span>`
+      : `<span style="background:rgba(0,0,0,0.12);color:#000;padding:2px 8px;border-radius:10px;font-size:0.75rem;margin-left:6px;"><i class="fa-solid fa-lock"></i> Staff (Additions only)</span>`;
 
   banner.innerHTML = `
     <span style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
@@ -15500,8 +15515,7 @@ window.renderCustomerInvoicesTable = function(searchTerm = "") {
     return;
   }
 
-  const _role = (USER_ROLE || localStorage.getItem("jomish_role") || "").trim().toUpperCase();
-  const canCancel = ["CEO", "ADMIN", "MANAGER", "TECH", "SUPERVISOR"].includes(_role) || _role.includes("SUPERVISOR") || _role.includes("MANAGER") || USER_NAME === "System Technician";
+  const canCancel = _canCancelPendingOrder();
 
   tbody.innerHTML = list.map(inv => {
     const invNum = inv.invoice_number || inv.pos_order_id;
