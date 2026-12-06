@@ -4386,15 +4386,18 @@ app.post("/api/pos/end-shift", authenticateToken, (req, res) => {
           // Close any lingering open shifts for THIS cashier only
           await new Promise((r) => db.run("UPDATE cashier_shifts SET status = 'CLOSED', end_time = COALESCE(end_time, ?) WHERE cashier_id = ? AND status = 'OPEN'", [endTimeNow, cashierId], r));
 
-          // Fetch all transactions that occurred during this shift (across all staff) for the shift statement
+          // Fetch all transactions that occurred during this shift (across all staff & waiters) for the shift statement
           const startIsoStr = startTime instanceof Date ? startTime.toISOString() : String(startTime || "");
           const shiftTxs = await new Promise((resolve) => {
             db.all(
               `SELECT t.id, t.transaction_date, t.amount, t.type, t.description, t.payment_status, t.recorded_by,
                       CASE WHEN t.recorded_by = 9999 THEN 'System Technician' ELSE COALESCE(NULLIF(e.nickname,''), e.first_name || ' ' || e.last_name) END AS cashier_name,
+                      COALESCE(NULLIF(TRIM(p.served_by), ''), NULLIF(TRIM(ew.nickname), ''), NULLIF(TRIM(ew.first_name || ' ' || ew.last_name), ''), '') AS served_by,
                       COALESCE(t.receipt_no, t.id) AS receipt_no
                FROM transactions t
                LEFT JOIN employees e ON t.recorded_by = e.id
+               LEFT JOIN pos_orders p ON p.transaction_id = t.id
+               LEFT JOIN employees ew ON p.waiter_id = ew.id
                WHERE t.transaction_date >= ? AND t.transaction_date <= ?
                ORDER BY t.transaction_date ASC, t.id ASC`,
               [startIsoStr, endTimeNow],
@@ -4741,7 +4744,7 @@ app.get("/api/reports/sme-cashier", authenticateToken, (req, res) => {
       allShiftSql += ` AND cs.cashier_id = ?`;
       allShiftParams.push(cashier_id);
     }
-    allShiftSql += ` ORDER BY cs.start_time DESC, cs.id DESC`;
+    allShiftSql += ` ORDER BY (CASE WHEN cs.start_time IS NULL THEN 1 ELSE 0 END) ASC, cs.start_time DESC, cs.id DESC`;
 
     ensureCashierShiftsSchema(() => {
       db.all(allShiftSql, allShiftParams, async (shiftErr, allMatchingShifts) => {
@@ -4773,18 +4776,34 @@ app.get("/api/reports/sme-cashier", authenticateToken, (req, res) => {
           })
         );
 
-        const useShiftAllTx = shiftWindows.length > 0;
+        // If no specific shift is tapped yet, return ONLY the list of shifts (no mixed transactions list)
+        if (!shift_id) {
+          return res.json({
+            shifts: enrichedShifts,
+            reports: [],
+            transactions: [],
+            waiters: [],
+            selected_shifts: [],
+          });
+        }
+
+        if (shiftWindows.length === 0) {
+          return res.json({
+            shifts: enrichedShifts,
+            reports: [],
+            transactions: [],
+            waiters: [],
+            selected_shifts: [],
+          });
+        }
+
         const makeWindowClause = (col) =>
           shiftWindows.map(() => `(${col} >= ? AND ${col} <= ?)`).join(" OR ");
-        const windowParams = useShiftAllTx ? shiftWindows.flatMap((w) => [w.start, w.end]) : [];
+        const windowParams = shiftWindows.flatMap((w) => [w.start, w.end]);
 
-        // ── 1. POS orders: aggregate sales across exact shift window(s) (all staff on shift)
-        const posParams = useShiftAllTx
-          ? [...windowParams]
-          : (cashier_id ? [startIso, endIso, cashier_id] : [startIso, endIso]);
-        const posWhere = useShiftAllTx
-          ? `(${makeWindowClause("po.order_date")})`
-          : `po.order_date >= ? AND po.order_date <= ?${cashier_id ? " AND po.cashier_id = ?" : ""}`;
+        // ── 1. POS orders: aggregate sales across exact shift window(s) (all staff/waiters on shift)
+        const posParams = [...windowParams];
+        const posWhere = `(${makeWindowClause("po.order_date")})`;
         const posSql = `
     SELECT
       po.cashier_id,
@@ -4813,12 +4832,8 @@ app.get("/api/reports/sme-cashier", authenticateToken, (req, res) => {
   `;
 
         // ── 2. Transactions: expenses + manual income across exact shift window(s)
-        const txParams = useShiftAllTx
-          ? [...windowParams]
-          : (cashier_id ? [startIso, endIso, cashier_id] : [startIso, endIso]);
-        const txWhere = useShiftAllTx
-          ? `(${makeWindowClause("tx.transaction_date")})`
-          : `tx.transaction_date >= ? AND tx.transaction_date <= ?${cashier_id ? " AND tx.recorded_by = ?" : ""}`;
+        const txParams = [...windowParams];
+        const txWhere = `(${makeWindowClause("tx.transaction_date")})`;
         const txSql = `
     SELECT
       tx.recorded_by as cashier_id,
@@ -4830,22 +4845,36 @@ app.get("/api/reports/sme-cashier", authenticateToken, (req, res) => {
     GROUP BY tx.recorded_by
   `;
 
-        // ── 3. Detail: ALL transactions on the matching shift(s) (NOT restricted to t.recorded_by = cashier_id when shift(s) exist)
-        const detailParams = useShiftAllTx
-          ? [...windowParams]
-          : (cashier_id ? [startIso, endIso, cashier_id] : [startIso, endIso]);
-        const detailWhere = useShiftAllTx
-          ? `(${makeWindowClause("t.transaction_date")})`
-          : `t.transaction_date >= ? AND t.transaction_date <= ?${cashier_id ? " AND t.recorded_by = ?" : ""}`;
+        // ── 3. Detail: ALL transactions on the tapped shift (including waiter & staff names)
+        const detailParams = [...windowParams];
+        const detailWhere = `(${makeWindowClause("t.transaction_date")})`;
         const detailSql = `
     SELECT
       t.id, t.transaction_date, t.amount, t.type, t.description, t.payment_status, t.recorded_by,
       CASE WHEN t.recorded_by = 9999 THEN 'System Technician' ELSE COALESCE(NULLIF(e.nickname,''), e.first_name || ' ' || e.last_name) END AS cashier_name,
+      COALESCE(NULLIF(TRIM(p.served_by), ''), NULLIF(TRIM(ew.nickname), ''), NULLIF(TRIM(ew.first_name || ' ' || ew.last_name), ''), '') AS served_by,
+      COALESCE(p.payment_method, '') AS payment_method,
       COALESCE(t.receipt_no, t.id) AS receipt_no
     FROM transactions t
     LEFT JOIN employees e ON t.recorded_by = e.id
+    LEFT JOIN pos_orders p ON p.transaction_id = t.id
+    LEFT JOIN employees ew ON p.waiter_id = ew.id
     WHERE ${detailWhere}
     ORDER BY t.transaction_date ASC, t.id ASC
+  `;
+
+        // ── 4. Waiters breakdown across all POS orders during this shift window
+        const waiterSql = `
+    SELECT
+      COALESCE(NULLIF(TRIM(po.served_by), ''), NULLIF(TRIM(ew.nickname), ''), NULLIF(TRIM(ew.first_name), ''), NULLIF(TRIM(ec.first_name), ''), 'Staff') AS waiter_name,
+      COUNT(po.id) AS orders_count,
+      COALESCE(SUM(po.total_amount), 0) AS total_amount
+    FROM pos_orders po
+    LEFT JOIN employees ew ON po.waiter_id = ew.id
+    LEFT JOIN employees ec ON po.cashier_id = ec.id
+    WHERE ${posWhere}
+    GROUP BY waiter_name
+    ORDER BY orders_count DESC, total_amount DESC
   `;
 
         db.all(posSql, posParams, (err, posRows) => {
@@ -4854,25 +4883,24 @@ app.get("/api/reports/sme-cashier", authenticateToken, (req, res) => {
             if (err2) return res.status(500).json({ error: err2.message });
             db.all(detailSql, detailParams, (err3, detailRows) => {
               if (err3) return res.status(500).json({ error: err3.message });
+              db.all(waiterSql, posParams, (errW, waiterRows) => {
 
-              // Tag each transaction with its shift_id / shift window; when shift windows exist, filter strictly to those windows
-              let finalDetails = detailRows || [];
-              if (shiftWindows.length > 0) {
-                finalDetails = finalDetails.reduce((acc, row) => {
-                  const txIso = toIso(row.transaction_date);
-                  const matched = shiftWindows.find((w) => txIso >= w.start && txIso <= w.end);
-                  if (matched) {
-                    acc.push({
-                      ...row,
-                      shift_id: matched.id,
-                      shift_start: matched.start,
-                      shift_end: matched.raw.end_time ? matched.end : null,
-                      shift_cashier: matched.cashier_name,
-                    });
-                  }
-                  return acc;
-                }, []);
-              }
+              // Deduplicate by t.id cleanly and tag each transaction with its shift window
+              const seenTxIds = new Set();
+              const finalDetails = (detailRows || []).reduce((acc, row) => {
+                if (seenTxIds.has(row.id)) return acc;
+                seenTxIds.add(row.id);
+                const txIso = toIso(row.transaction_date);
+                const matched = shiftWindows.find((w) => txIso >= w.start && txIso <= w.end) || shiftWindows[0];
+                acc.push({
+                  ...row,
+                  shift_id: matched.id,
+                  shift_start: matched.start,
+                  shift_end: matched.raw.end_time ? matched.end : null,
+                  shift_cashier: matched.cashier_name,
+                });
+                return acc;
+              }, []);
 
               // Merge POS + transaction rows by cashier_id; resolve names from employees table
               db.all("SELECT id, first_name, last_name, nickname, role FROM employees", [], (err4, emps) => {
@@ -4927,8 +4955,10 @@ app.get("/api/reports/sme-cashier", authenticateToken, (req, res) => {
                   reports,
                   transactions: finalDetails,
                   shifts: enrichedShifts,
+                  waiters: errW ? [] : (waiterRows || []),
                   selected_shifts: targetShifts.map((s) => s.id),
                 });
+              });
               });
             });
           });
