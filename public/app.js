@@ -1085,6 +1085,9 @@ function switchPOSView(viewName) {
     if (b) b.classList.add("active");
     loadTechTenants();
   }
+  if (window.LiquidGlass) {
+    requestAnimationFrame(() => window.LiquidGlass.sync());
+  }
 }
 window.switchPOSView = switchPOSView;
 
@@ -1222,27 +1225,18 @@ function setPOSCashTab(mode) {
   if (mode === "cashin") {
     if (expenseForm) expenseForm.style.display = "none";
     if (cashinForm) cashinForm.style.display = "flex";
-    if (tabExpense) {
-      tabExpense.style.background = "transparent";
-      tabExpense.style.color = "var(--text-muted)";
-    }
-    if (tabCashin) {
-      tabCashin.style.background = "#10B981";
-      tabCashin.style.color = "#fff";
-    }
+    if (tabExpense) tabExpense.classList.remove("active");
+    if (tabCashin) tabCashin.classList.add("active");
     if (title) title.innerHTML = '<i class="fa-solid fa-hand-holding-dollar" style="color:#10B981;"></i> Add Cash to Drawer';
   } else {
     if (expenseForm) expenseForm.style.display = "flex";
     if (cashinForm) cashinForm.style.display = "none";
-    if (tabExpense) {
-      tabExpense.style.background = "#EF4444";
-      tabExpense.style.color = "#fff";
-    }
-    if (tabCashin) {
-      tabCashin.style.background = "transparent";
-      tabCashin.style.color = "var(--text-muted)";
-    }
+    if (tabExpense) tabExpense.classList.add("active");
+    if (tabCashin) tabCashin.classList.remove("active");
     if (title) title.innerHTML = '<i class="fa-solid fa-money-bill-transfer" style="color:#EF4444;"></i> Record Expense';
+  }
+  if (window.LiquidGlass) {
+    requestAnimationFrame(() => window.LiquidGlass.sync());
   }
 }
 window.setPOSCashTab = setPOSCashTab;
@@ -2719,6 +2713,9 @@ function enforceRBAC() {
       }
     }
   });
+  if (window.LiquidGlass) {
+    requestAnimationFrame(() => window.LiquidGlass.sync(true));
+  }
 
   // Sync POS cart buttons according to role
   // Supervisor is at waiter level for register: cannot pay, only prints invoice
@@ -7635,6 +7632,17 @@ function toggleSmeView(view) {
   if (invView) invView.style.display = "none";
   if (archView) archView.style.display = "none";
 
+  const smeBtnMap = {
+    transactions: "btn-sme-transactions",
+    invoices: "btn-sme-invoices",
+    reports: "btn-sme-reports",
+    products: "btn-sme-product-sales",
+    archives: "btn-sme-archives",
+  };
+  document.querySelectorAll("#sme-nav-bar > button").forEach((b) => b.classList.remove("active"));
+  const activeSmeBtn = document.getElementById(smeBtnMap[view]);
+  if (activeSmeBtn) activeSmeBtn.classList.add("active");
+
   if (view === "transactions") {
     if (txView) txView.style.display = "block";
   } else if (view === "reports") {
@@ -7649,6 +7657,9 @@ function toggleSmeView(view) {
   } else if (view === "archives") {
     if (archView) archView.style.display = "block";
     loadArchiveManager();
+  }
+  if (window.LiquidGlass) {
+    requestAnimationFrame(() => window.LiquidGlass.sync());
   }
 }
 
@@ -9286,6 +9297,9 @@ window.setInventoryFilterTab = function(tabName) {
 
   const searchVal = document.getElementById("inventory-search")?.value || "";
   window.filterInventory(searchVal);
+  if (window.LiquidGlass) {
+    requestAnimationFrame(() => window.LiquidGlass.sync());
+  }
 };
 
 window.filterInventory = function(query) {
@@ -15020,8 +15034,12 @@ function toggleSmeFinanceMode() {
     const canSeeInvoices = ["CEO", "MANAGER", "SUPERVISOR", "ADMIN", "TECH"].includes(_role) || USER_NAME === "System Technician";
     const btnInv = document.getElementById("btn-sme-invoices");
     if (btnInv) btnInv.style.display = canSeeInvoices ? "inline-flex" : "none";
+    toggleSmeView("transactions");
     loadTransactions();
     if (canSeeInvoices) loadCustomerInvoices();
+  }
+  if (window.LiquidGlass) {
+    requestAnimationFrame(() => window.LiquidGlass.sync(true));
   }
 }
 

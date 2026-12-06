@@ -121,6 +121,7 @@
     <link rel="stylesheet" href="style.css?v=18">
     <link rel="stylesheet" href="premium-theme.css?v=6">
     <link rel="stylesheet" href="skeu-patch.css?v=6">
+    <link rel="stylesheet" href="liquid-glass.css?v=1">
     <script src="kiosk-lock.js"></script>
     <script defer src="lib/socket.io.js"></script>
     <script defer src="lib/jspdf.umd.min.js"></script>
@@ -212,12 +213,14 @@
                     <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
                         <button onclick="toggleSmeFinanceMode()" class="secondary-btn"><i class="fa-solid fa-arrow-left"></i> Back to POS</button>
                         <input type="text" id="sme-search" placeholder="Search Receipt No or Item..." style="padding:8px 12px; border-radius:6px; border:1px solid var(--border); background:var(--surface); color:var(--text); width: 220px;">
-                        <button id="btn-sme-transactions" class="secondary-btn" onclick="toggleSmeView('transactions')"><i class="fa-solid fa-money-bill-transfer"></i> Transactions</button>
-                        <button id="btn-sme-invoices" class="secondary-btn" onclick="toggleSmeView('invoices')"><i class="fa-solid fa-file-invoice-dollar"></i> Customer Invoices <span id="sme-invoice-badge" style="background:#EF4444; color:#fff; border-radius:10px; padding:1px 6px; font-size:0.72rem; margin-left:4px; display:none;">0</span></button>
-                        <button id="btn-sme-pending" class="secondary-btn" onclick="switchPOSView('pending')"><i class="fa-solid fa-clock-rotate-left"></i> Pending Orders</button>
-                        <button id="btn-sme-reports" class="secondary-btn" onclick="toggleSmeView('reports')"><i class="fa-solid fa-user-tie"></i> Cashier Reports</button>
-                        <button id="btn-sme-product-sales" class="secondary-btn" onclick="toggleSmeView('products')"><i class="fa-solid fa-chart-pie"></i> Products Sold Counter</button>
-                        <button id="btn-sme-archives" class="secondary-btn" onclick="toggleSmeView('archives')"><i class="fa-solid fa-box-archive"></i> PDF Archives</button>
+                        <div id="sme-nav-bar" class="lg-dock" data-preset="obsidian">
+                            <button id="btn-sme-transactions" class="secondary-btn active" onclick="toggleSmeView('transactions')"><i class="fa-solid fa-money-bill-transfer"></i> Transactions</button>
+                            <button id="btn-sme-invoices" class="secondary-btn" onclick="toggleSmeView('invoices')"><i class="fa-solid fa-file-invoice-dollar"></i> Customer Invoices <span id="sme-invoice-badge" style="background:#EF4444; color:#fff; border-radius:10px; padding:1px 6px; font-size:0.72rem; margin-left:4px; display:none;">0</span></button>
+                            <button id="btn-sme-pending" class="secondary-btn" onclick="switchPOSView('pending')"><i class="fa-solid fa-clock-rotate-left"></i> Pending Orders</button>
+                            <button id="btn-sme-reports" class="secondary-btn" onclick="toggleSmeView('reports')"><i class="fa-solid fa-user-tie"></i> Cashier Reports</button>
+                            <button id="btn-sme-product-sales" class="secondary-btn" onclick="toggleSmeView('products')"><i class="fa-solid fa-chart-pie"></i> Products Sold Counter</button>
+                            <button id="btn-sme-archives" class="secondary-btn" onclick="toggleSmeView('archives')"><i class="fa-solid fa-box-archive"></i> PDF Archives</button>
+                        </div>
                         <button id="btn-add-tx" class="primary-btn">+ New Transaction</button>
                     </div>
                 </header>
@@ -465,14 +468,14 @@
                     <!-- Single-row toolbar: title | tabs | search -->
                     <div id="pos-toolbar">
                         <span id="pos-toolbar-title"><i class="fa-solid fa-cash-register"></i> JomishPOS</span>
-                        <div id="pos-tab-bar">
+                        <div id="pos-tab-bar" class="lg-dock" data-preset="obsidian">
                             <button id="pos-nav-register" class="pos-tab hidden" style="display: none;" onclick="switchPOSView('register')"><i class="fa-solid fa-cash-register"></i> Register</button>
                             <button id="pos-nav-pending" class="pos-tab hidden" style="display: none;" onclick="switchPOSView('pending')"><i class="fa-solid fa-file-invoice-dollar"></i> Pending <span id="cod-badge-count" style="background:var(--danger); color:white; border-radius:50%; padding:2px 8px; font-size:0.75rem; margin-left:5px; display:none;">0</span></button>
                             <button id="pos-nav-stock" class="pos-tab hidden" style="display: none;" onclick="switchPOSView('stock')"><i class="fa-solid fa-box"></i> Inventory</button>
                             <button id="pos-nav-lowstock" class="pos-tab hidden" style="display: none;" onclick="switchPOSView('low-stock')"><i class="fa-solid fa-triangle-exclamation" style="color:#F59E0B;"></i> Low Stock <span id="pos-lowstock-badge" style="background:#EF4444; color:white; border-radius:10px; padding:1px 6px; font-size:0.72rem; margin-left:4px; font-weight:700; display:none;">0</span></button>
                             <button id="pos-nav-expenses" class="pos-tab hidden" style="display: none;" onclick="switchPOSView('expenses')"><i class="fa-solid fa-money-bill-transfer"></i> Cash / Expenses</button>
                             <button id="pos-nav-credits" class="pos-tab hidden" style="display: none;" onclick="switchPOSView('credits')"><i class="fa-solid fa-handshake"></i> Credits</button>
-                            <button id="pos-nav-finance" class="pos-tab pos-tab-finance hidden" style="display: none;" onclick="toggleSmeFinanceMode()"><i class="fa-solid fa-sack-dollar"></i> Finance Hub</button>
+                            <button id="pos-nav-finance" class="pos-tab pos-tab-finance hidden" data-lg-tone="gold" style="display: none;" onclick="toggleSmeFinanceMode()"><i class="fa-solid fa-sack-dollar"></i> Finance Hub</button>
                             <button id="pos-nav-hr" class="pos-tab pos-tab-hr hidden" style="display: none;" onclick="switchPOSView('hr')"><i class="fa-solid fa-users"></i> Staff / HR</button>
                             <button id="pos-nav-tech" class="pos-tab-tech" style="display:none;" onclick="switchPOSView('tech')"><i class="fa-solid fa-server"></i> Tech Hub</button>
                         </div>
@@ -695,7 +698,7 @@
                         </header>
 
                         <!-- Inventory Sub-Tabs: All Inventory | Low Stock Items | Out of Stock -->
-                        <div id="inventory-filter-tabs" style="display:flex; gap:10px; margin-bottom:15px; flex-wrap:wrap; align-items:center;">
+                        <div id="inventory-filter-tabs" class="lg-dock" data-preset="obsidian" style="margin-bottom:15px;">
                             <button type="button" class="inv-filter-btn active" id="inv-tab-all" onclick="setInventoryFilterTab('all')">
                                 <i class="fa-solid fa-boxes-stacked"></i> All Inventory (<span id="inv-count-all">0</span>)
                             </button>
@@ -744,11 +747,11 @@
                         <!-- LEFT: Quick Entry Form -->
                         <div class="card" style="background:var(--surface); border:1px solid var(--border); border-radius:14px; padding:24px; position:sticky; top:20px;">
                             <!-- Action Mode Tabs: Expense vs Cash In / Float -->
-                            <div style="display:flex; gap:8px; margin-bottom:16px; background:var(--background); padding:4px; border-radius:10px; border:1px solid var(--border);">
-                                <button type="button" id="tab-btn-expense" onclick="setPOSCashTab('expense')" style="flex:1; padding:8px 10px; font-size:0.82rem; font-weight:700; border-radius:8px; border:none; background:#EF4444; color:#fff; cursor:pointer; transition:all 0.2s;">
+                            <div id="pos-cash-mode-tabs" class="lg-dock lg-dock-stretch" data-preset="obsidian" style="margin-bottom:16px;">
+                                <button type="button" id="tab-btn-expense" class="lg-tab active" data-lg-tone="danger" onclick="setPOSCashTab('expense')">
                                     <i class="fa-solid fa-money-bill-transfer"></i> Expense
                                 </button>
-                                <button type="button" id="tab-btn-cashin" onclick="setPOSCashTab('cashin')" style="flex:1; padding:8px 10px; font-size:0.82rem; font-weight:700; border-radius:8px; border:none; background:transparent; color:var(--text-muted); cursor:pointer; transition:all 0.2s;">
+                                <button type="button" id="tab-btn-cashin" class="lg-tab" data-lg-tone="success" onclick="setPOSCashTab('cashin')">
                                     <i class="fa-solid fa-hand-holding-dollar"></i> + Cash In (Float)
                                 </button>
                             </div>
@@ -1785,6 +1788,7 @@
         </div>
     </div>
     <script src="offline-db.js?v=3"></script>
-    <script src="app.js?v=54"></script>
+    <script src="liquid-glass.js?v=1"></script>
+    <script src="app.js?v=55"></script>
 </body>
 </html>
