@@ -4609,7 +4609,7 @@ app.put("/api/pos_orders/:id/items", authenticateToken, async (req, res) => {
           }
         }
 
-        const isUserAuthorizedToAdjust = canUserAdjustPendingOrder(req.user, order);
+        const isUserAuthorizedToAdjust = canUserCancelPendingOrder(req.user);
 
         if (!isUserAuthorizedToAdjust) {
           for (const [pidStr, origQty] of Object.entries(existingQtyByPid)) {
@@ -4618,10 +4618,12 @@ app.put("/api/pos_orders/:id/items", authenticateToken, async (req, res) => {
             const newQty = newQtyByPid[pid] || 0;
             if (newQty < origQty) {
               const itemName = existingNamesByPid[pidStr] || `Product #${pid}`;
-              throw new Error(
+              const err = new Error(
                 `Cannot reduce "${itemName}" from ${origQty} to ${newQty}. ` +
-                `Saved order items can only be reduced or removed by an authorized user.`
+                `Only Admin or Supervisor can reduce or remove already-saved order items; waiters and cashiers can only add more items.`
               );
+              err.statusCode = 403;
+              throw err;
             }
           }
         }

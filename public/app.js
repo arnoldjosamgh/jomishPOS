@@ -4415,14 +4415,14 @@ function updateCartQty(id, delta) {
   const item = posCart.find((i) => i.id === id);
   if (!item) return;
 
-  const canAdjust = _canAdjustPendingOrderObj(_currentEditOrder);
+  const canReduceSaved = _canCancelPendingOrder();
 
-  // In edit mode: unauthorized users cannot reduce below the original saved quantity
-  if (_currentEditOrder && delta < 0 && !canAdjust) {
+  // In edit mode: ONLY Admin & Supervisor can reduce below the already-saved quantity; Waiter & Cashier can only add more
+  if (_currentEditOrder && delta < 0 && !canReduceSaved) {
     const itemId = item.product_id || item.id;
     const origQty = (_editOrderOriginalQtys && _editOrderOriginalQtys[itemId]) ? Number(_editOrderOriginalQtys[itemId]) : 0;
     if (origQty > 0 && item.qty - 1 < origQty) {
-      showToast(`Only authorized staff can reduce or remove saved order items. Cancel the edit to discard the order.`, "warning");
+      showToast(`Only Admin or Supervisor can reduce already-saved items. You can only add more products.`, "warning");
       return;
     }
   }
@@ -4456,15 +4456,15 @@ function updateCartQty(id, delta) {
 }
 
 window.removeFromCart = function (id) {
-  const canAdjust = _canAdjustPendingOrderObj(_currentEditOrder);
+  const canReduceSaved = _canCancelPendingOrder();
 
-  // In edit mode: unauthorized users cannot remove items that existed in the original saved order
-  if (_currentEditOrder && !canAdjust) {
+  // In edit mode: ONLY Admin & Supervisor can remove items that existed before editing; Waiter & Cashier can only add more
+  if (_currentEditOrder && !canReduceSaved) {
     const item = posCart.find((i) => i.id === id);
     const itemId = item ? (item.product_id || item.id) : null;
     const origQty = itemId && _editOrderOriginalQtys ? Number(_editOrderOriginalQtys[itemId] || 0) : 0;
     if (origQty > 0) {
-      showToast(`Only authorized staff can remove original items from a saved order. You can only add new items or increase quantities.`, "warning");
+      showToast(`Only Admin or Supervisor can remove already-saved items. You can only add more products.`, "warning");
       return;
     }
   }
@@ -4484,16 +4484,16 @@ function setCartQty(id, val) {
   const item = posCart.find((i) => i.id === id);
   if (!item) return;
 
-  const canAdjust = _canAdjustPendingOrderObj(_currentEditOrder);
+  const canReduceSaved = _canCancelPendingOrder();
 
-  // In edit mode: clamp to original qty minimum for original items UNLESS user is authorized
-  if (_currentEditOrder && item && !canAdjust) {
+  // In edit mode: clamp to original saved qty minimum UNLESS user is Admin or Supervisor
+  if (_currentEditOrder && item && !canReduceSaved) {
     const itemId = item.product_id || item.id;
     const origQty = (_editOrderOriginalQtys && _editOrderOriginalQtys[itemId]) ? Number(_editOrderOriginalQtys[itemId]) : 0;
     if (origQty > 0) {
       if (isNaN(qty) || qty < origQty) {
         item.qty = origQty;
-        showToast(`Only authorized staff can set "${item.name}" below its original quantity of ${origQty}.`, "warning");
+        showToast(`Only Admin or Supervisor can set "${item.name}" below its saved quantity of ${origQty}.`, "warning");
         renderCart();
         return;
       }
@@ -4535,8 +4535,14 @@ function renderCart() {
   const container = document.getElementById("cart-items");
   container.innerHTML = "";
   let subtotal = 0;
+  const canReduceSaved = !_currentEditOrder || _canCancelPendingOrder();
   posCart.forEach((item) => {
     subtotal += item.price * item.qty;
+    const itemId = item.product_id || item.id;
+    const origQty = (_currentEditOrder && _editOrderOriginalQtys && _editOrderOriginalQtys[itemId]) ? Number(_editOrderOriginalQtys[itemId]) : 0;
+    const lockMinus = _currentEditOrder && !canReduceSaved && origQty > 0 && item.qty <= origQty;
+    const lockRemove = _currentEditOrder && !canReduceSaved && origQty > 0;
+    const minQty = (_currentEditOrder && !canReduceSaved && origQty > 0) ? origQty : 1;
     const el = document.createElement("div");
     el.className = "cart-item";
     const thumbHtml =
@@ -4549,13 +4555,13 @@ function renderCart() {
                 <div class="cart-item-info"><strong>${item.name}</strong><span>UGX ${item.price.toFixed(0)}</span></div>
             </div>
             <div class="cart-item-controls">
-                <button class="qty-btn" onclick="updateCartQty(${item.id}, -1)">-</button>
-                <input type="number" min="1" value="${item.qty}" 
+                <button class="qty-btn" onclick="updateCartQty(${item.id}, -1)" ${lockMinus ? 'disabled style="opacity:0.35;cursor:not-allowed;" title="Only Admin or Supervisor can reduce saved items"' : ''}>-</button>
+                <input type="number" min="${minQty}" value="${item.qty}" 
                     style="width:48px; text-align:center; background:var(--background); border:1px solid var(--border); border-radius:6px; color:var(--text); font-size:0.95rem; font-weight:700; padding:4px 0;"
                     onchange="setCartQty(${item.id}, this.value)"
-                    oninput="setCartQty(${item.id}, this.value)">
+                    ${_currentEditOrder ? '' : `oninput="setCartQty(${item.id}, this.value)"`}>
                 <button class="qty-btn" onclick="updateCartQty(${item.id}, 1)">+</button>
-                <button class="qty-btn" onclick="removeFromCart(${item.id})" title="Remove item" style="color:var(--danger, #EF4444); border-color:rgba(239, 68, 68, 0.35); margin-left:4px;"><i class="fa-solid fa-trash-can"></i></button>
+                ${lockRemove ? '' : `<button class="qty-btn" onclick="removeFromCart(${item.id})" title="Remove item" style="color:var(--danger, #EF4444); border-color:rgba(239, 68, 68, 0.35); margin-left:4px;"><i class="fa-solid fa-trash-can"></i></button>`}
             </div>`;
     container.appendChild(el);
   });
@@ -14232,7 +14238,7 @@ async function openEditPendingOrder(posOrderId) {
     posCart = items.map(i => {
       const itemId = i.id || i.product_id;
       const qty = Number(i.qty) || 1;
-      _editOrderOriginalQtys[itemId] = qty;
+      _editOrderOriginalQtys[itemId] = (_editOrderOriginalQtys[itemId] || 0) + qty;
       const prod = (typeof cachedProducts !== "undefined" && Array.isArray(cachedProducts) && cachedProducts.find(p => p.id === itemId)) || {};
       const isTracked = prod.track_stock !== undefined ? (prod.track_stock !== 0) : (i.track_stock !== undefined ? i.track_stock !== 0 : true);
       const stock = prod.stock !== undefined ? Number(prod.stock) : (i.stock !== undefined ? Number(i.stock) : 0);
@@ -14282,8 +14288,8 @@ async function openEditPendingOrder(posOrderId) {
     }
 
     const invLabel = formatDocNo("INV", _currentEditOrder.invoice_number || posOrderId);
-    const canAdjust = _canAdjustPendingOrderObj(_currentEditOrder);
-    showToast(`Editing Order ${invLabel} — ${canAdjust ? 'add, reduce, remove items then save' : 'add items then save'}`, 'warning');
+    const canReduceSaved = _canCancelPendingOrder();
+    showToast(`Editing Order ${invLabel} — ${canReduceSaved ? 'add, reduce, or remove items then save' : 'add more items then save (only Admin/Supervisor can reduce)'}`, 'warning');
   } catch (e) {
     alert('Error loading order: ' + e.message);
   }
@@ -14320,10 +14326,8 @@ function _showEditOrderBanner(posOrderId, order) {
   `;
 
   const adminBadge = canCancel
-    ? `<span style="background:#000;color:#fcd34d;padding:2px 8px;border-radius:10px;font-size:0.75rem;margin-left:6px;"><i class="fa-solid fa-shield-halved"></i> Can reduce, remove &amp; cancel (reverts stock)</span>`
-    : canAdjust
-      ? `<span style="background:#000;color:#fcd34d;padding:2px 8px;border-radius:10px;font-size:0.75rem;margin-left:6px;"><i class="fa-solid fa-pen"></i> Can adjust quantities (reverts stock)</span>`
-      : `<span style="background:rgba(0,0,0,0.12);color:#000;padding:2px 8px;border-radius:10px;font-size:0.75rem;margin-left:6px;"><i class="fa-solid fa-lock"></i> Staff (Additions only)</span>`;
+    ? `<span style="background:#000;color:#fcd34d;padding:2px 8px;border-radius:10px;font-size:0.75rem;margin-left:6px;"><i class="fa-solid fa-shield-halved"></i> Admin / Supervisor (Can reduce, remove &amp; cancel)</span>`
+    : `<span style="background:rgba(0,0,0,0.12);color:#000;padding:2px 8px;border-radius:10px;font-size:0.75rem;margin-left:6px;"><i class="fa-solid fa-lock"></i> Staff (Additions only — Admin/Supervisor to reduce)</span>`;
 
   banner.innerHTML = `
     <span style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
