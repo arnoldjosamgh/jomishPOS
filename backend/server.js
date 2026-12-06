@@ -1901,14 +1901,21 @@ app.delete("/api/transactions/:id", authenticateToken, async (req, res) => {
   }
 
   // F8 deletion: food was already prepared/served and is disposed in dustbin -> do NOT restore stock.
-  // Pending cancellation by Admin: order not made yet -> DO restore stock.
+  // Non-F8 cancellation: restore stock ONLY if the transaction/order is NOT paid yet (PENDING / UNPAID).
   const isF8 = req.query.is_f8 === "true" || req.query.source === "f8" || req.query.restore_stock === "false";
-  const shouldRestoreStock = !isF8;
+  let stockRestored = false;
   
   try {
     const currentSchema = req.tenantSchema || getSchema();
     const deletedPosOrderIds = [];
     await db.withTransaction(async (q) => {
+      let allowRestoreForUnpaid = false;
+      if (!isF8) {
+        const txCheck = await q("SELECT payment_status FROM transactions WHERE id = ?", [numericId]);
+        const txRow = txCheck.rows && txCheck.rows[0];
+        const payStatus = String(txRow?.payment_status || "").trim().toUpperCase();
+        allowRestoreForUnpaid = payStatus === "PENDING";
+      }
 
       // 1. Find the pos_order(s) linked to this transaction
       const posOrderRes = await q("SELECT id FROM pos_orders WHERE transaction_id = ?", [numericId]);
@@ -1917,16 +1924,24 @@ app.delete("/api/transactions/:id", authenticateToken, async (req, res) => {
           const posOrderId = poRow.id;
           deletedPosOrderIds.push(posOrderId);
           
-          // Restore stock ONLY if NOT deleted via F8 (e.g. cancelled in pending by admin before food is made)
-          if (shouldRestoreStock) {
+          // Restore stock ONLY if NOT F8 AND order was still unpaid (before checkout)
+          if (!isF8 && allowRestoreForUnpaid) {
             const itemsRes = await q(
-              "SELECT oi.product_id, oi.qty, p.track_stock FROM order_items oi LEFT JOIN products p ON p.id = oi.product_id WHERE oi.pos_order_id = ?",
+              "SELECT oi.product_id, oi.product_name, oi.qty, p.track_stock, p.stock FROM order_items oi LEFT JOIN products p ON p.id = oi.product_id WHERE oi.pos_order_id = ?",
               [posOrderId]
             );
             if (itemsRes.rows && itemsRes.rows.length > 0) {
-              for (let item of itemsRes.rows) {
+              for (const item of itemsRes.rows) {
                 if (!item.product_id || item.track_stock === 0) continue; // Made-to-order or custom: no stock to restore
-                await q("UPDATE products SET stock = stock + ? WHERE id = ?", [item.qty, item.product_id]);
+                const restoreQty = parseInt(item.qty, 10) || 0;
+                if (restoreQty <= 0) continue;
+                const stockBefore = Number(item.stock) || 0;
+                await q("UPDATE products SET stock = stock + ? WHERE id = ?", [restoreQty, item.product_id]);
+                await q(
+                  "INSERT INTO stock_movements (product_id, product_name, movement_type, qty, stock_before, stock_after, note, performed_by) VALUES (?, ?, 'ADJUSTMENT', ?, ?, ?, ?, ?)",
+                  [item.product_id, item.product_name || "Product", restoreQty, stockBefore, stockBefore + restoreQty, `Cancelled unpaid Order #${posOrderId}`, userName || "Staff"]
+                ).catch(() => {});
+                stockRestored = true;
               }
             }
           }
@@ -1948,7 +1963,8 @@ app.delete("/api/transactions/:id", authenticateToken, async (req, res) => {
       await q("INSERT OR IGNORE INTO recycled_transaction_ids (id) VALUES (?)", [numericId]).catch(() => {});
     }, 3, currentSchema);
     emitAndBust(currentSchema, "transactions", "finance_summary");
-    if (shouldRestoreStock) {
+    if (stockRestored) {
+      bustCache(currentSchema, "products", "products_sold");
       emitToTenant(currentSchema, "db_updated", { module: "products" }); // update stock on clients when stock was returned
     }
     emitToTenant(currentSchema, "db_updated", {
@@ -1971,12 +1987,12 @@ app.delete("/api/transactions/:id", authenticateToken, async (req, res) => {
       pos_order_ids: deletedPosOrderIds,
     });
     res.json({
-      message: shouldRestoreStock
+      message: stockRestored
         ? "Transaction successfully deleted and stock returned."
         : "Transaction successfully deleted.",
       pos_order_id: deletedPosOrderIds[0] || null,
       pos_order_ids: deletedPosOrderIds,
-      stock_restored: shouldRestoreStock,
+      stock_restored: stockRestored,
     });
   } catch (err) {
     console.error("Error deleting transaction " + id + ":", err);
@@ -4486,7 +4502,44 @@ app.get("/api/pos_orders/:id/items", authenticateToken, (req, res) => {
   });
 });
 
-// Update items of a pending POS order (Cashier edit)
+function isOrderUnpaidStatus(txPaymentStatus, orderRow) {
+  const status = String(txPaymentStatus || "").trim().toUpperCase();
+  const method = String(orderRow?.payment_method || "").trim().toUpperCase();
+  const paidAmt = Number(orderRow?.amount_paid || 0);
+  if (status === "PAID" || paidAmt > 0 || method === "CREDIT") return false;
+  if (status === "PENDING") return true;
+  return (method === "COD" || method === "INVOICE") && status !== "PAID" && paidAmt <= 0;
+}
+
+function canUserAdjustPendingOrder(user, order) {
+  const role = String(user?.role || "").trim().toUpperCase();
+  if (
+    ["CEO", "ADMIN", "TECH", "MANAGER", "SUPERVISOR", "CASHIER"].includes(role) ||
+    role.includes("ADMIN") ||
+    role.includes("TECH") ||
+    role.includes("CASHIER") ||
+    (user?.prefix && String(user.prefix).endsWith("000")) ||
+    Boolean(user?.permissions?.can_see_sme)
+  ) {
+    return true;
+  }
+  const uid = Number(user?.id);
+  if (uid && (Number(order?.waiter_id) === uid || Number(order?.cashier_id) === uid)) {
+    return true;
+  }
+  const served = String(order?.served_by || "").trim().toLowerCase();
+  if (!served) return false;
+  const fullName = String(user?.name || "").trim().toLowerCase();
+  const firstName = fullName.split(/\s+/)[0];
+  const username = String(user?.username || "").trim().toLowerCase();
+  return Boolean(
+    served === fullName ||
+      (firstName && served === firstName) ||
+      (username && served === username)
+  );
+}
+
+// Update items of an unpaid pending POS order (reverts stock delta when quantities are reduced)
 app.put("/api/pos_orders/:id/items", authenticateToken, async (req, res) => {
   const currentSchema = req.tenantSchema || (await resolveTenantSchema(req.user, req)) || getSchema();
   if (currentSchema === "public" && req.user && req.user.role !== "TECH") {
@@ -4519,11 +4572,20 @@ app.put("/api/pos_orders/:id/items", authenticateToken, async (req, res) => {
     try {
       let newTotal = 0;
       await db.withTransaction(async (q) => {
-        const ordRes = await q("SELECT * FROM pos_orders WHERE id = ?", [posOrderId]);
+        const ordRes = await q(
+          "SELECT p.*, t.payment_status AS tx_payment_status FROM pos_orders p LEFT JOIN transactions t ON p.transaction_id = t.id WHERE p.id = ?",
+          [posOrderId]
+        );
         if (!ordRes.rows || ordRes.rows.length === 0) {
           throw new Error("Order not found");
         }
         const order = ordRes.rows[0];
+
+        if (!isOrderUnpaidStatus(order.tx_payment_status, order)) {
+          const err = new Error("Cannot edit an order that has already been paid.");
+          err.statusCode = 400;
+          throw err;
+        }
 
         // Get existing items
         const existRes = await q("SELECT * FROM order_items WHERE pos_order_id = ?", [posOrderId]);
@@ -4555,21 +4617,7 @@ app.put("/api/pos_orders/:id/items", authenticateToken, async (req, res) => {
           }
         }
 
-        // SERVER-SIDE GUARD: Once an order is saved, original items can be
-        // adjusted by Cashiers, Supervisors, Managers, Admins, CEOs, or the waiter who served it.
-        const isUserAuthorizedToAdjust = [
-          "CEO",
-          "ADMIN",
-          "TECH",
-          "MANAGER",
-          "SUPERVISOR",
-          "CASHIER",
-        ].includes(userRoleNow) ||
-          userRoleNow.includes("ADMIN") ||
-          userRoleNow.includes("TECH") ||
-          (req.user && req.user.prefix && String(req.user.prefix).endsWith("000")) ||
-          (order.waiter_id && req.user && req.user.id === order.waiter_id) ||
-          (order.served_by && req.user && req.user.name && order.served_by.toLowerCase() === String(req.user.name).trim().split(/\s+/)[0].toLowerCase());
+        const isUserAuthorizedToAdjust = canUserAdjustPendingOrder(req.user, order);
 
         if (!isUserAuthorizedToAdjust) {
           for (const [pidStr, origQty] of Object.entries(existingQtyByPid)) {
@@ -4604,25 +4652,24 @@ app.put("/api/pos_orders/:id/items", authenticateToken, async (req, res) => {
             if (prodRes.rows && prodRes.rows.length > 0) {
               const prod = prodRes.rows[0];
               if (prod.track_stock !== 0) {
-                const stockBefore = prod.stock;
+                const stockBefore = Number(prod.stock) || 0;
                 if (delta > 0) {
-                  const currentStock = Number(prod.stock) || 0;
-                  if (currentStock <= 0) {
+                  if (stockBefore <= 0) {
                     throw new Error(`Cannot add "${prod.name}". Product is OUT OF STOCK (0 available).`);
                   }
-                  if (currentStock < delta) {
-                    throw new Error(`Cannot add ${delta} of "${prod.name}". Only ${currentStock} remaining in stock.`);
+                  if (stockBefore < delta) {
+                    throw new Error(`Cannot add ${delta} of "${prod.name}". Only ${stockBefore} remaining in stock.`);
                   }
                   // More items added -> deduct stock
                   const updateRes = await q("UPDATE products SET stock = stock - ? WHERE id = ? AND stock >= ?", [delta, pid, delta]);
                   const affected = updateRes.rowCount !== undefined ? updateRes.rowCount : (updateRes.changes !== undefined ? updateRes.changes : 1);
                   if (affected === 0) {
-                    throw new Error(`Stock conflict for "${prod.name}". Only ${currentStock} remaining in stock.`);
+                    throw new Error(`Stock conflict for "${prod.name}". Only ${stockBefore} remaining in stock.`);
                   }
-                  const stockAfter = Math.max(0, currentStock - delta);
+                  const stockAfter = Math.max(0, stockBefore - delta);
                   await q(
                     "INSERT INTO stock_movements (product_id, product_name, movement_type, qty, stock_before, stock_after, note, performed_by) VALUES (?, ?, 'SALE', ?, ?, ?, ?, ?)",
-                    [pid, prod.name || newNamesByPid[pid] || "Product", -delta, currentStock, stockAfter, `Added to Order #${posOrderId}`, cashierName]
+                    [pid, prod.name || newNamesByPid[pid] || "Product", -delta, stockBefore, stockAfter, `Added to Order #${posOrderId}`, cashierName]
                   ).catch((e) => console.error("[stock_movements] SALE edit error:", e.message));
                 } else {
                   // Items reduced -> restore stock
@@ -4661,7 +4708,7 @@ app.put("/api/pos_orders/:id/items", authenticateToken, async (req, res) => {
         await q("UPDATE deliveries SET total_amount = ? WHERE pos_order_id = ? OR order_id = ?", [newTotal, posOrderId, posOrderId]).catch(() => {});
       }, 3, currentSchema);
 
-      emitAndBust(currentSchema, "products", "products");
+      emitAndBust(currentSchema, "products", "products", "products_sold");
       emitAndBust(currentSchema, "transactions", "finance_summary");
       emitToTenant(currentSchema, "db_updated", { module: "deliveries" });
       emitToTenant(currentSchema, "db_updated", { module: "pos" });
@@ -4669,7 +4716,114 @@ app.put("/api/pos_orders/:id/items", authenticateToken, async (req, res) => {
       res.json({ success: true, message: "Order updated successfully", total_amount: newTotal });
     } catch (err) {
       console.error("Edit order error:", err);
-      res.status(err.message === "Order not found" ? 404 : 500).json({ error: err.message });
+      const code = err.statusCode || (err.message === "Order not found" ? 404 : 500);
+      res.status(code).json({ error: err.message });
+    }
+  });
+});
+
+// Cancel an unpaid pending POS order BEFORE checkout & revert stock cleanly (leaves F8 completely untouched)
+app.post("/api/pos_orders/:id/cancel", authenticateToken, async (req, res) => {
+  const currentSchema = req.tenantSchema || (await resolveTenantSchema(req.user, req)) || getSchema();
+  if (currentSchema === "public" && req.user && req.user.role !== "TECH") {
+    return res.status(403).json({ error: "Invalid tenant schema context. Please refresh or re-login." });
+  }
+
+  const posOrderId = parseInt(req.params.id, 10);
+  if (isNaN(posOrderId)) {
+    return res.status(400).json({ error: "Invalid order ID" });
+  }
+
+  const staffName = req.user ? (req.user.name || req.user.username || "Staff") : "Staff";
+
+  return asyncLocalStorage.run(currentSchema, async () => {
+    try {
+      let txId = null;
+      await db.withTransaction(async (q) => {
+        const ordRes = await q(
+          "SELECT p.*, t.payment_status AS tx_payment_status FROM pos_orders p LEFT JOIN transactions t ON p.transaction_id = t.id WHERE p.id = ?",
+          [posOrderId]
+        );
+        if (!ordRes.rows || ordRes.rows.length === 0) {
+          const err = new Error("Order not found");
+          err.statusCode = 404;
+          throw err;
+        }
+        const order = ordRes.rows[0];
+        txId = order.transaction_id || null;
+
+        if (!isOrderUnpaidStatus(order.tx_payment_status, order)) {
+          const err = new Error("This order is already paid and cannot be cancelled as pending.");
+          err.statusCode = 400;
+          throw err;
+        }
+
+        if (!canUserAdjustPendingOrder(req.user, order)) {
+          const err = new Error("Forbidden: You do not have permission to cancel this order.");
+          err.statusCode = 403;
+          throw err;
+        }
+
+        const itemsRes = await q(
+          "SELECT oi.product_id, oi.product_name, oi.qty, p.track_stock, p.stock FROM order_items oi LEFT JOIN products p ON p.id = oi.product_id WHERE oi.pos_order_id = ?",
+          [posOrderId]
+        );
+        for (const item of (itemsRes.rows || [])) {
+          if (!item.product_id || item.track_stock === 0) continue;
+          const restoreQty = parseInt(item.qty, 10) || 0;
+          if (restoreQty <= 0) continue;
+          const stockBefore = Number(item.stock) || 0;
+          await q("UPDATE products SET stock = stock + ? WHERE id = ?", [restoreQty, item.product_id]);
+          await q(
+            "INSERT INTO stock_movements (product_id, product_name, movement_type, qty, stock_before, stock_after, note, performed_by) VALUES (?, ?, 'ADJUSTMENT', ?, ?, ?, ?, ?)",
+            [item.product_id, item.product_name || "Product", restoreQty, stockBefore, stockBefore + restoreQty, `Cancelled unpaid Order #${posOrderId}`, staffName]
+          ).catch(() => {});
+        }
+
+        await q("DELETE FROM order_items WHERE pos_order_id = ?", [posOrderId]);
+        await q("DELETE FROM credit_records WHERE pos_order_id = ?", [posOrderId]).catch(() => {});
+        await q("DELETE FROM deliveries WHERE order_id = ? OR pos_order_id = ?", [posOrderId, posOrderId]).catch(() => {});
+        await q("DELETE FROM pos_orders WHERE id = ?", [posOrderId]);
+
+        if (txId) {
+          await q("DELETE FROM sold_barcodes WHERE transaction_id = ?", [txId]).catch(() => {});
+          await q("DELETE FROM transactions WHERE id = ?", [txId]);
+          await q("INSERT OR IGNORE INTO recycled_transaction_ids (id) VALUES (?)", [txId]).catch(() => {});
+        }
+      }, 3, currentSchema);
+
+      emitAndBust(currentSchema, "products", "products", "products_sold");
+      emitAndBust(currentSchema, "transactions", "finance_summary");
+      emitToTenant(currentSchema, "db_updated", {
+        module: "deliveries",
+        action: "delete",
+        transaction_id: txId,
+        pos_order_id: posOrderId,
+        pos_order_ids: [posOrderId],
+      });
+      emitToTenant(currentSchema, "db_updated", {
+        module: "pos",
+        action: "delete",
+        transaction_id: txId,
+        pos_order_id: posOrderId,
+        pos_order_ids: [posOrderId],
+      });
+      emitToTenant(currentSchema, "order_deleted", {
+        transaction_id: txId,
+        pos_order_id: posOrderId,
+        pos_order_ids: [posOrderId],
+      });
+
+      res.json({
+        success: true,
+        stock_restored: true,
+        pos_order_id: posOrderId,
+        transaction_id: txId,
+        message: "Unpaid order cancelled and stock reverted.",
+      });
+    } catch (err) {
+      console.error("Cancel pending order error:", err);
+      res.status(err.statusCode || 500).json({ error: err.message });
     }
   });
 });

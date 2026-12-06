@@ -4372,17 +4372,41 @@ function addToCart(p, scannedBarcode = null) {
   renderCart();
 }
 
+function _canAdjustPendingOrderObj(order) {
+  const _role = (USER_ROLE || localStorage.getItem("jomish_role") || "").toUpperCase();
+  if (
+    ["CEO", "ADMIN", "TECH", "MANAGER", "SUPERVISOR", "CASHIER"].includes(_role) ||
+    _role.includes("ADMIN") ||
+    _role.includes("TECH") ||
+    _role.includes("CASHIER")
+  ) {
+    return true;
+  }
+  if (!order) return false;
+  const uid = Number(localStorage.getItem("jomish_user_id") || 0);
+  if (uid && (Number(order.waiter_id) === uid || Number(order.cashier_id) === uid)) {
+    return true;
+  }
+  const served = String(order.served_by || "").trim().toLowerCase();
+  if (!served) return false;
+  const fullName = (USER_NAME || localStorage.getItem("jomish_name") || "").trim().toLowerCase();
+  const firstName = fullName.split(/\s+/)[0];
+  const username = (localStorage.getItem("jomish_username") || "").trim().toLowerCase();
+  return Boolean(
+    served === fullName ||
+      (firstName && served === firstName) ||
+      (username && served === username)
+  );
+}
+
 function updateCartQty(id, delta) {
   const item = posCart.find((i) => i.id === id);
   if (!item) return;
 
-  const _role = (USER_ROLE || localStorage.getItem("jomish_role") || "").toUpperCase();
-  const rawStaffName = (USER_NAME || localStorage.getItem("jomish_name") || "").trim().split(/\s+/)[0].toLowerCase();
-  const isServerOfOrder = Boolean(_currentEditOrder && _currentEditOrder.served_by && _currentEditOrder.served_by.toLowerCase() === rawStaffName);
-  const isAdminOrCEO = ["CEO", "ADMIN", "TECH", "MANAGER", "SUPERVISOR", "CASHIER"].includes(_role) || _role.includes("ADMIN") || _role.includes("TECH") || isServerOfOrder;
+  const canAdjust = _canAdjustPendingOrderObj(_currentEditOrder);
 
   // In edit mode: unauthorized users cannot reduce below the original saved quantity
-  if (_currentEditOrder && delta < 0 && !isAdminOrCEO) {
+  if (_currentEditOrder && delta < 0 && !canAdjust) {
     const itemId = item.product_id || item.id;
     const origQty = (_editOrderOriginalQtys && _editOrderOriginalQtys[itemId]) ? Number(_editOrderOriginalQtys[itemId]) : 0;
     if (origQty > 0 && item.qty - 1 < origQty) {
@@ -4391,18 +4415,21 @@ function updateCartQty(id, delta) {
     }
   }
 
-  // Stock limit guard when increasing quantity
+  // Stock limit guard when increasing quantity (account for qty already held by this edit order)
   if (delta > 0) {
     const prod = (typeof cachedProducts !== "undefined" && Array.isArray(cachedProducts) && cachedProducts.find((x) => x.id === id)) || item;
     const isTracked = (prod && prod.track_stock !== undefined) ? (prod.track_stock !== 0) : (item.track_stock !== 0);
     const currentStock = Number(prod && prod.stock !== undefined ? prod.stock : item.stock) || 0;
+    const itemId = item.product_id || item.id;
+    const reservedInEdit = (_currentEditOrder && _editOrderOriginalQtys && _editOrderOriginalQtys[itemId]) ? Number(_editOrderOriginalQtys[itemId]) : 0;
+    const effectiveStock = currentStock + reservedInEdit;
     if (isTracked) {
-      if (currentStock <= 0) {
+      if (effectiveStock <= 0) {
         showToast(`Cannot add more "${item.name}". Out of stock (0 available)!`, "error");
         return;
       }
-      if (item.qty + delta > currentStock) {
-        showToast(`Cannot sell more than ${currentStock} of "${item.name}". Only ${currentStock} remaining in stock!`, "warning");
+      if (item.qty + delta > effectiveStock) {
+        showToast(`Cannot sell more than ${effectiveStock} of "${item.name}". Only ${currentStock} remaining in stock!`, "warning");
         return;
       }
     }
@@ -4417,13 +4444,10 @@ function updateCartQty(id, delta) {
 }
 
 window.removeFromCart = function (id) {
-  const _role = (USER_ROLE || localStorage.getItem("jomish_role") || "").toUpperCase();
-  const rawStaffName = (USER_NAME || localStorage.getItem("jomish_name") || "").trim().split(/\s+/)[0].toLowerCase();
-  const isServerOfOrder = Boolean(_currentEditOrder && _currentEditOrder.served_by && _currentEditOrder.served_by.toLowerCase() === rawStaffName);
-  const isAdminOrCEO = ["CEO", "ADMIN", "TECH", "MANAGER", "SUPERVISOR", "CASHIER"].includes(_role) || _role.includes("ADMIN") || _role.includes("TECH") || isServerOfOrder;
+  const canAdjust = _canAdjustPendingOrderObj(_currentEditOrder);
 
   // In edit mode: unauthorized users cannot remove items that existed in the original saved order
-  if (_currentEditOrder && !isAdminOrCEO) {
+  if (_currentEditOrder && !canAdjust) {
     const item = posCart.find((i) => i.id === id);
     const itemId = item ? (item.product_id || item.id) : null;
     const origQty = itemId && _editOrderOriginalQtys ? Number(_editOrderOriginalQtys[itemId] || 0) : 0;
@@ -4433,7 +4457,7 @@ window.removeFromCart = function (id) {
     }
   }
   if (posCart.length <= 1) {
-    showToast("An order must have at least one item. If you wish to cancel this order, tap Cancel.", "warning");
+    showToast("An order must have at least one item. Tap Cancel Order to void it and restore stock.", "warning");
     return;
   }
   const item = posCart.find((i) => i.id === id);
@@ -4448,13 +4472,10 @@ function setCartQty(id, val) {
   const item = posCart.find((i) => i.id === id);
   if (!item) return;
 
-  const _role = (USER_ROLE || localStorage.getItem("jomish_role") || "").toUpperCase();
-  const rawStaffName = (USER_NAME || localStorage.getItem("jomish_name") || "").trim().split(/\s+/)[0].toLowerCase();
-  const isServerOfOrder = Boolean(_currentEditOrder && _currentEditOrder.served_by && _currentEditOrder.served_by.toLowerCase() === rawStaffName);
-  const isAdminOrCEO = ["CEO", "ADMIN", "TECH", "MANAGER", "SUPERVISOR", "CASHIER"].includes(_role) || _role.includes("ADMIN") || _role.includes("TECH") || isServerOfOrder;
+  const canAdjust = _canAdjustPendingOrderObj(_currentEditOrder);
 
   // In edit mode: clamp to original qty minimum for original items UNLESS user is authorized
-  if (_currentEditOrder && item && !isAdminOrCEO) {
+  if (_currentEditOrder && item && !canAdjust) {
     const itemId = item.product_id || item.id;
     const origQty = (_editOrderOriginalQtys && _editOrderOriginalQtys[itemId]) ? Number(_editOrderOriginalQtys[itemId]) : 0;
     if (origQty > 0) {
@@ -4472,17 +4493,20 @@ function setCartQty(id, val) {
     return;
   }
 
-  // Stock limit guard on direct input
+  // Stock limit guard on direct input (account for qty already held by this edit order)
   const prod = (typeof cachedProducts !== "undefined" && Array.isArray(cachedProducts) && cachedProducts.find((x) => x.id === id)) || item;
   const isTracked = (prod && prod.track_stock !== undefined) ? (prod.track_stock !== 0) : (item.track_stock !== 0);
   const currentStock = Number(prod && prod.stock !== undefined ? prod.stock : item.stock) || 0;
+  const itemId = item.product_id || item.id;
+  const reservedInEdit = (_currentEditOrder && _editOrderOriginalQtys && _editOrderOriginalQtys[itemId]) ? Number(_editOrderOriginalQtys[itemId]) : 0;
+  const effectiveStock = currentStock + reservedInEdit;
   if (isTracked) {
-    if (currentStock <= 0) {
+    if (effectiveStock <= 0) {
       showToast(`Cannot sell "${item.name}". Out of stock (0 available)!`, "error");
       removeFromCart(id);
       return;
     }
-    if (qty > currentStock) {
+    if (qty > effectiveStock) {
       item.qty = currentStock;
       showToast(`Cannot sell ${qty} of "${item.name}". Only ${currentStock} remaining in stock!`, "warning");
       renderCart();
@@ -13749,6 +13773,10 @@ function _renderPendingOrders(deliveries, currentQuery = "") {
               style="background:var(--surface); color:var(--text); border:1px solid var(--border); padding:10px 14px; border-radius:6px; cursor:pointer; font-weight:600; white-space:nowrap;">
               <i class="fa-solid fa-pen-to-square"></i> Edit Order
             </button>
+            ${_canAdjustPendingOrderObj(d) ? `<button onclick="cancelPendingOrder(${d.pos_order_id}, ${d.transaction_id || 0})"
+              style="background:rgba(239,68,68,0.12); color:#ef4444; border:1px solid rgba(239,68,68,0.35); padding:10px 14px; border-radius:6px; cursor:pointer; font-weight:600; white-space:nowrap;" title="Cancel unpaid order and restore stock">
+              <i class="fa-solid fa-trash-can"></i> Cancel Order
+            </button>` : ''}
             ${isCashierRole ? `<button onclick="openPendingOrderCheckout(${d.pos_order_id}, ${d.total_amount}, '${safeClient}', '${safeServer}')"
               style="background:var(--primary); color:white; border:none; padding:10px 18px; border-radius:6px; cursor:pointer; font-weight:600; white-space:nowrap;">
               <i class="fa-solid fa-cash-register"></i> Collect Payment
@@ -13847,21 +13875,32 @@ window.loadPendingCOD = async function (force = true) {
   }
 };
 
-// Cancel / Void a pending order directly from the Pending tab
+// Cancel / Void an unpaid pending order directly (reverts stock; never touches F8/paid orders)
 window.cancelPendingOrder = async function (posOrderId, txId) {
-  if (!confirm("Are you sure you want to cancel and void this pending order? This action cannot be undone.")) return;
+  if (!confirm("Cancel this unpaid order and return all items back to stock?")) return;
   try {
     showToast("Cancelling order...", "info");
-    const targetId = txId || posOrderId;
-    // When an order is in pending and cancelled by admin, it was not made yet — put back stock
-    const res = await fetchAuth(`${API_URL}/transactions/${targetId}?restore_stock=true`, { method: "DELETE" });
+    const res = await fetchAuth(`${API_URL}/pos_orders/${posOrderId}/cancel`, { method: "POST" });
     if (res.ok) {
-      showToast("Order cancelled successfully and stock returned.", "success");
+      showToast("Order cancelled and stock reverted.", "success");
+      if (_currentEditOrder && Number(_currentEditOrder.id) === Number(posOrderId)) {
+        cancelEditOrder();
+      }
       const card = document.getElementById(`pending-order-card-${posOrderId}`);
       if (card) card.remove();
+      if (window.OfflineDB && typeof window.OfflineDB.bustCache === "function") {
+        await Promise.allSettled([
+          window.OfflineDB.bustCache("/deliveries"),
+          window.OfflineDB.bustCache("/customer-invoices"),
+          window.OfflineDB.bustCache("/api/products"),
+        ]);
+      }
       loadPendingCOD(true);
       if (typeof loadPOSProducts === "function") loadPOSProducts();
-      if (typeof loadInventory === "function") loadInventory();
+      const invSection = document.getElementById("inventory");
+      if (invSection && invSection.classList.contains("active") && typeof loadInventory === "function") loadInventory();
+      const invView = document.getElementById("sme-view-invoices");
+      if (invView && invView.style.display !== "none" && typeof loadCustomerInvoices === "function") loadCustomerInvoices();
     } else {
       const err = await res.json().catch(() => ({}));
       showToast("Failed to cancel order: " + (err.error || "Server error"), "danger");
@@ -14209,8 +14248,8 @@ async function openEditPendingOrder(posOrderId) {
     }
 
     const invLabel = formatDocNo("INV", _currentEditOrder.invoice_number || posOrderId);
-    const isAdminOrCEO = ["CEO", "ADMIN", "TECH", "MANAGER", "SUPERVISOR"].includes(_role) || _role.includes("ADMIN") || _role.includes("TECH");
-    showToast(`Editing Order ${invLabel} — ${isAdminOrCEO ? 'add, reduce, or remove items then save' : 'add items then save'}`, 'warning');
+    const canAdjust = _canAdjustPendingOrderObj(_currentEditOrder);
+    showToast(`Editing Order ${invLabel} — ${canAdjust ? 'add, reduce, remove items then save' : 'add items then save'}`, 'warning');
   } catch (e) {
     alert('Error loading order: ' + e.message);
   }
@@ -14227,8 +14266,7 @@ function _showEditOrderBanner(posOrderId, order) {
   if (existing) existing.remove();
 
   const invLabel = formatDocNo("INV", order.invoice_number || posOrderId);
-  const _role = (USER_ROLE || localStorage.getItem("jomish_role") || "").toUpperCase();
-  const isAdminOrCEO = ["CEO", "ADMIN", "TECH", "MANAGER", "SUPERVISOR"].includes(_role) || _role.includes("ADMIN") || _role.includes("TECH");
+  const canAdjust = _canAdjustPendingOrderObj(order);
 
   const banner = document.createElement('div');
   banner.id = 'edit-order-banner';
@@ -14238,13 +14276,16 @@ function _showEditOrderBanner(posOrderId, order) {
     <button onclick="submitWaiterOrder()" id="btn-save-edit-order" style="background:#16a34a;color:#fff;border:none;padding:6px 14px;border-radius:6px;font-weight:700;cursor:pointer;font-size:0.82rem;">
       <i class="fa-solid fa-floppy-disk"></i> Save & Print Token
     </button>
-    <button onclick="cancelEditOrder()" style="background:#dc2626;color:#fff;border:none;padding:6px 12px;border-radius:6px;font-weight:700;cursor:pointer;font-size:0.82rem;">
-      <i class="fa-solid fa-xmark"></i> Cancel
+    ${canAdjust ? `<button onclick="cancelPendingOrder(${posOrderId}, ${order.transaction_id || 0})" style="background:#991b1b;color:#fff;border:none;padding:6px 12px;border-radius:6px;font-weight:700;cursor:pointer;font-size:0.82rem;" title="Cancel this unpaid order and restore stock">
+      <i class="fa-solid fa-trash-can"></i> Cancel Order
+    </button>` : ''}
+    <button onclick="cancelEditOrder()" style="background:#334155;color:#fff;border:none;padding:6px 12px;border-radius:6px;font-weight:700;cursor:pointer;font-size:0.82rem;">
+      <i class="fa-solid fa-xmark"></i> Close Edit
     </button>
   `;
 
-  const adminBadge = isAdminOrCEO
-    ? `<span style="background:#000;color:#fcd34d;padding:2px 8px;border-radius:10px;font-size:0.75rem;margin-left:6px;"><i class="fa-solid fa-shield-halved"></i> CEO / Admin (Can remove & reduce items)</span>`
+  const adminBadge = canAdjust
+    ? `<span style="background:#000;color:#fcd34d;padding:2px 8px;border-radius:10px;font-size:0.75rem;margin-left:6px;"><i class="fa-solid fa-shield-halved"></i> Can reduce, remove &amp; cancel (reverts stock)</span>`
     : `<span style="background:rgba(0,0,0,0.12);color:#000;padding:2px 8px;border-radius:10px;font-size:0.75rem;margin-left:6px;"><i class="fa-solid fa-lock"></i> Staff (Additions only)</span>`;
 
   banner.innerHTML = `
@@ -14335,12 +14376,13 @@ async function saveEditAndProceedToPayment() {
     const data = await res.json();
     const updatedTotal = parseFloat(data.total_amount) || posCart.reduce((sum, item) => sum + (item.price * (item.qty || 1)), 0);
 
-    // Clean up edit mode
+    // Clean up edit mode & refresh product stock in POS UI
     const banner = document.getElementById("edit-order-banner");
     if (banner) banner.remove();
     _currentEditOrder = null;
     _editOrderOriginalQtys = {};
     _editOrderOriginalItems = [];
+    if (typeof loadPOSProducts === "function") loadPOSProducts();
 
     // Directly open payment checkout for this exact order
     openPendingOrderCheckout(editOrderId, updatedTotal, clientName, servedBy);
