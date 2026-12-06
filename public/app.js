@@ -435,6 +435,9 @@ document.addEventListener("DOMContentLoaded", () => {
   loadSystemStatus();
   checkDataLossWarning();
   setTimeout(() => {
+    if (typeof checkDatabasePaymentReminderBanner === "function") {
+      checkDatabasePaymentReminderBanner();
+    }
     if (typeof checkCreditorReminderBanner === "function") {
       checkCreditorReminderBanner();
     }
@@ -806,10 +809,11 @@ document.addEventListener("DOMContentLoaded", () => {
   }
   window.updateAppOnlineStatus = updateAppOnlineStatus;
 
-  // Active server verification — checks real server reachability rather than trusting OS navigator.onLine
+  // Active server verification — uses lightweight ?ping=1 (no DB query) and pauses when hidden
   async function verifyServerConnectivity() {
+    if (document.hidden && navigator.onLine) return;
     try {
-      const res = await fetch(`${API_URL}/system/status`, { cache: "no-store" });
+      const res = await fetch(`${API_URL}/system/status?ping=1`, { cache: "no-store" });
       if (res.ok) {
         const banner = document.getElementById("app-offline-banner");
         if (banner) banner.style.display = "none";
@@ -827,12 +831,12 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   window.addEventListener("offline", () => {
     // Double check with real HTTP ping before marking offline to avoid OS false alarms
-    fetch(`${API_URL}/system/status`, { cache: "no-store" })
+    fetch(`${API_URL}/system/status?ping=1`, { cache: "no-store" })
       .then(r => { if (!r.ok) updateAppOnlineStatus(true); else updateAppOnlineStatus(false); })
       .catch(() => updateAppOnlineStatus(true));
   });
   updateAppOnlineStatus();
-  setInterval(verifyServerConnectivity, 45000);
+  setInterval(verifyServerConnectivity, 120000);
 });
 
 function initNavigation() {
@@ -1756,8 +1760,10 @@ function registerDevice() {
   // Initial Ping
   pingDevice(devId, devName, devType);
 
-  // Continuous Heartbeat (every 30s)
-  setInterval(() => pingDevice(devId, devName, devType), 30000);
+  // Minimal Heartbeat (every 3 min, skipped while tab is backgrounded)
+  setInterval(() => {
+    if (!document.hidden) pingDevice(devId, devName, devType);
+  }, 180000);
 }
 
 // ==== DEVICE MANAGEMENT ====
@@ -2026,6 +2032,7 @@ function startDevicesAutoRefresh() {
 }
 
 let _liveclockInterval = null;
+let _lastDbBannerTick = 0;
 function startLiveClock() {
   if (window._liveclockInterval) return; // Prevent stacking intervals
   window._liveclockInterval = setInterval(() => {
@@ -2034,6 +2041,13 @@ function startLiveClock() {
     const clock2 = document.getElementById("live-clock-dash");
     if (clock1) clock1.textContent = now;
     if (clock2) clock2.textContent = now;
+    _lastDbBannerTick++;
+    if (_lastDbBannerTick >= 60) {
+      _lastDbBannerTick = 0;
+      if (typeof checkDatabasePaymentReminderBanner === "function") {
+        checkDatabasePaymentReminderBanner();
+      }
+    }
   }, 1000);
 }
 
@@ -2116,10 +2130,14 @@ function initSockets() {
         window.OfflineDB.bustCache("/customer-invoices").catch(() => {});
         window.OfflineDB.bustCache("/pos_orders").catch(() => {});
       }
-      if (USER_PERMISSIONS.can_see_sme || document.querySelector("#transactions-table")) {
+      const smeEl = document.getElementById("sme-business");
+      const smeActive = smeEl && !smeEl.classList.contains("hidden") && smeEl.style.display !== "none" && smeEl.classList.contains("active");
+      const dashActive = document.getElementById("dashboard")?.classList.contains("active");
+      const posActive = document.getElementById("pos-terminal")?.classList.contains("active");
+      if (smeActive && document.getElementById("sme-view-transactions")?.style.display !== "none") {
         loadTransactions();
-        loadDashboard();
       }
+      if (dashActive) loadDashboard();
       const expView = document.getElementById("pos-expenses-view");
       if (expView && !expView.classList.contains("hidden")) {
         loadPOSExpenses();
@@ -2131,14 +2149,17 @@ function initSockets() {
           if (!ids.length && data.transaction_id) removePendingOrderFromUI(null, data.transaction_id);
         }
       }
-      if (typeof loadPendingCOD === "function") loadPendingCOD(true);
-      if (typeof loadCustomerInvoices === "function") loadCustomerInvoices();
+      if (posActive && typeof loadPendingCOD === "function") loadPendingCOD(true);
+      const invView = document.getElementById("sme-view-invoices");
+      if (smeActive && invView && invView.style.display !== "none" && typeof loadCustomerInvoices === "function") {
+        loadCustomerInvoices();
+      }
     } else if (
       data.module === "schedules" ||
       data.module === "shift_assignments"
     ) {
-      // Refresh dashboard timetable always; full grid only if tab is active
-      if (typeof window.loadDayTimetable === "function")
+      // Refresh dashboard timetable only if dashboard is active; full grid only if schedules tab is active
+      if (document.getElementById("dashboard")?.classList.contains("active") && typeof window.loadDayTimetable === "function")
         window.loadDayTimetable();
       const section = document.getElementById("schedules");
       if (
@@ -2164,14 +2185,18 @@ function initSockets() {
           if (!ids.length && data.transaction_id) removePendingOrderFromUI(null, data.transaction_id);
         }
       }
-      if (typeof loadDeliveries === "function") loadDeliveries();
-      if (typeof loadPendingCOD === "function") loadPendingCOD(true);
-      if (typeof loadCustomerInvoices === "function") loadCustomerInvoices();
-      // Ensure Finance Hub transactions reflect immediately when orders are created or updated
-      if (USER_PERMISSIONS.can_see_sme || document.querySelector("#transactions-table")) {
+      const posActive = document.getElementById("pos-terminal")?.classList.contains("active");
+      const smeEl = document.getElementById("sme-business");
+      const smeActive = smeEl && !smeEl.classList.contains("hidden") && smeEl.style.display !== "none" && smeEl.classList.contains("active");
+      const dashActive = document.getElementById("dashboard")?.classList.contains("active");
+      if (document.getElementById("deliveries")?.classList.contains("active") && typeof loadDeliveries === "function") loadDeliveries();
+      if (posActive && typeof loadPendingCOD === "function") loadPendingCOD(true);
+      const invView = document.getElementById("sme-view-invoices");
+      if (smeActive && invView && invView.style.display !== "none" && typeof loadCustomerInvoices === "function") loadCustomerInvoices();
+      if (smeActive && document.getElementById("sme-view-transactions")?.style.display !== "none") {
         loadTransactions();
-        loadDashboard();
       }
+      if (dashActive) loadDashboard();
     } else if (data.module === "products") {
       cachedProducts = []; // Bust cache so next POS scan fetches fresh data with additional_barcodes
       if (window.OfflineDB && typeof window.OfflineDB.bustCache === "function") {
@@ -2204,16 +2229,16 @@ function initSockets() {
     } else if (data.module === "calendar") {
       if (typeof renderCalendar === "function") renderCalendar();
     } else if (data.module === "emails") {
-      if (USER_PERMISSIONS.can_see_secretary) {
+      if (USER_PERMISSIONS.can_see_secretary && document.getElementById("secretary-hub")?.classList.contains("active")) {
         if (typeof fetchGlobalUnreadEmails === "function")
           fetchGlobalUnreadEmails();
         loadEmails();
       }
     } else if (data.module === "devices") {
-      // Refresh dashboard radar
-      loadHardwareRadar();
-      // Refresh HR Blueprint devices table if it's present in the DOM
-      const devTable = document.querySelector("#connected-devices-table tbody");
+      // Refresh dashboard radar ONLY when dashboard tab is active
+      if (document.getElementById("dashboard")?.classList.contains("active")) {
+        loadHardwareRadar();
+      }
     } else if (data.module === "credits") {
       if (window.OfflineDB && typeof window.OfflineDB.bustCache === "function") {
         window.OfflineDB.bustCache("/credits").catch(() => {});
@@ -2221,9 +2246,10 @@ function initSockets() {
         window.OfflineDB.bustCache("/buyers").catch(() => {});
         window.OfflineDB.bustCache("/api/buyers").catch(() => {});
       }
-      if (typeof loadCredits === "function") {
+      const creditsView = document.getElementById("pos-credits-view");
+      if (creditsView && !creditsView.classList.contains("hidden") && typeof loadCredits === "function") {
         loadCredits();
-      } else if (typeof checkCreditorReminderBanner === "function") {
+      } else if (document.getElementById("creditor-reminder-banner") && typeof checkCreditorReminderBanner === "function") {
         checkCreditorReminderBanner(null, true);
       }
     }
@@ -8111,12 +8137,6 @@ async function populateCashierSelect() {
   }
 }
 
-window.selectCashierShift = function (shiftId) {
-  const shiftSelect = document.getElementById("report-shift-select");
-  if (shiftSelect) shiftSelect.value = String(shiftId || "");
-  loadCashierReport();
-};
-
 async function loadCashierReport() {
   const startEl = document.getElementById("report-start-date");
   const endEl = document.getElementById("report-end-date");
@@ -8126,10 +8146,6 @@ async function loadCashierReport() {
   const end = endEl ? endEl.value : "";
   const cashierSelect = document.getElementById("report-cashier-select");
   const cashierId = cashierSelect ? cashierSelect.value : "";
-  const cashierLabel =
-    cashierSelect?.options[cashierSelect.selectedIndex]?.text || "All Cashiers";
-  const shiftSelect = document.getElementById("report-shift-select");
-  const shiftId = shiftSelect ? shiftSelect.value : "";
 
   if (!start || !end) {
     showToast("Please select both start and end dates.", "error");
@@ -8138,7 +8154,6 @@ async function loadCashierReport() {
 
   let url = `${API_URL}/reports/sme-cashier?start_date=${start}&end_date=${end}`;
   if (cashierId) url += `&cashier_id=${encodeURIComponent(cashierId)}`;
-  if (shiftId) url += `&shift_id=${encodeURIComponent(shiftId)}`;
 
   try {
     const res = await fetchAuth(url);
@@ -8146,31 +8161,8 @@ async function loadCashierReport() {
     const data = await res.json();
 
     const shifts = data.shifts || [];
-    const activeShifts = shiftId
-      ? shifts.filter((s) => String(s.id || s.shift_id) === String(shiftId))
-      : shifts;
-
-    // Populate Shift picker with all shifts matching date/cashier
-    if (shiftSelect) {
-      const prevShift = shiftSelect.value;
-      shiftSelect.innerHTML = '<option value="">All Shifts (List Only)</option>';
-      shifts.forEach((s) => {
-        const sid = s.id || s.shift_id;
-        const opt = document.createElement("option");
-        opt.value = sid;
-        const isActive = !s.end_time || s.status === "OPEN";
-        const st = formatDisplayDate(s.start_time, true);
-        const en = s.end_time ? formatDisplayDate(s.end_time, true) : "ACTIVE";
-        opt.textContent = `Shift #${sid} [${isActive ? "ACTIVE" : "CLOSED"}] — ${s.cashier_name || "Cashier"} (${st} -> ${en})`;
-        shiftSelect.appendChild(opt);
-      });
-      if (prevShift && shifts.some((s) => String(s.id || s.shift_id) === String(prevShift))) {
-        shiftSelect.value = prevShift;
-      }
-    }
-
     const summaryTable = document.getElementById("cashier-report-table");
-    const tbody = summaryTable ? summaryTable.querySelector("tbody") : null;
+    if (summaryTable) summaryTable.style.display = "none";
 
     let detailContainer = document.getElementById("cashier-report-detail");
     if (!detailContainer) {
@@ -8179,231 +8171,44 @@ async function loadCashierReport() {
       document.getElementById("sme-view-reports").appendChild(detailContainer);
     }
 
-    // ── NO SHIFT TAPPED: ONLY SHOW LIST OF SHIFTS & THEIR STATUS (ACTIVE / CLOSED) ──
-    if (!shiftId) {
-      if (summaryTable) summaryTable.style.display = "none";
-      if (!shifts.length) {
-        detailContainer.innerHTML =
-          '<div style="text-align:center; padding:32px; color:var(--text-muted); border:1px dashed var(--border); border-radius:12px; margin-top:10px;"><i class="fa-solid fa-clock-rotate-left" style="font-size:1.5rem; margin-bottom:8px; display:block;"></i>No shifts found for the selected period/cashier.</div>';
-        return;
-      }
-
-      detailContainer.innerHTML = `
-        <div style="margin-top:8px; margin-bottom:10px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-          <h3 style="margin:0; font-size:1rem; color:var(--text);">
-            <i class="fa-solid fa-business-time"></i> Shifts (${shifts.length})
-            <span style="font-size:0.8rem; font-weight:500; color:var(--text-muted); margin-left:8px;">Tap any shift to view all waiter & cashier transactions</span>
-          </h3>
-        </div>
-        <div style="display:grid; grid-template-columns:repeat(auto-fill, minmax(290px, 1fr)); gap:12px;">
-          ${shifts
-            .map((s) => {
-              const sid = s.id || s.shift_id;
-              const isOpen = !s.end_time || s.status === "OPEN";
-              const statusLabel = isOpen ? "ACTIVE" : "CLOSED";
-              const badgeBg = isOpen ? "rgba(16,185,129,0.16)" : "rgba(100,116,139,0.18)";
-              const badgeColor = isOpen ? "#10b981" : "var(--text-muted)";
-              return `<button type="button" onclick="selectCashierShift('${sid}')"
-                style="text-align:left; padding:14px 16px; border-radius:12px; border:1px solid ${isOpen ? "rgba(16,185,129,0.35)" : "var(--border)"}; background:var(--surface); color:var(--text); cursor:pointer; display:flex; flex-direction:column; gap:6px; transition:transform 0.15s ease, box-shadow 0.15s ease;"
-                onmouseover="this.style.transform='translateY(-2px)';"
-                onmouseout="this.style.transform='none';">
-                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; width:100%;">
-                  <strong style="color:var(--primary); font-size:1rem;">Shift #${sid}</strong>
-                  <span style="font-size:0.72rem; font-weight:800; letter-spacing:0.4px; padding:3px 10px; border-radius:999px; background:${badgeBg}; color:${badgeColor};">${statusLabel}</span>
-                </div>
-                <div style="font-size:0.88rem;">Cashier: <strong>${escapeHtml(s.cashier_name || "Cashier")}</strong></div>
-                <div style="font-size:0.8rem; color:var(--text-muted);">
-                  <div>Started: <strong>${formatDisplayDate(s.start_time, true)}</strong></div>
-                  <div>Ended: <strong>${s.end_time ? formatDisplayDate(s.end_time, true) : "ACTIVE"}</strong></div>
-                </div>
-                <div style="display:flex; justify-content:space-between; align-items:center; border-top:1px solid var(--border); padding-top:8px; margin-top:2px; font-size:0.82rem; width:100%;">
-                  <span>Start: <strong>UGX ${Number(s.start_cash || 0).toLocaleString()}</strong></span>
-                  <span>Sales: <strong style="color:#10b981;">UGX ${Number(s.total_sales || 0).toLocaleString()}</strong></span>
-                </div>
-              </button>`;
-            })
-            .join("")}
-        </div>
-      `;
+    if (!shifts.length) {
+      detailContainer.innerHTML =
+        '<div style="text-align:center; padding:32px; color:var(--text-muted); border:1px dashed var(--border); border-radius:12px; margin-top:10px;"><i class="fa-solid fa-clock-rotate-left" style="font-size:1.5rem; margin-bottom:8px; display:block;"></i>No shifts found for the selected period/cashier.</div>';
       return;
     }
 
-    // ── A SPECIFIC SHIFT WAS TAPPED: SHOW SHIFT SUMMARY + WAITERS + ALL SHIFT TRANSACTIONS ──
-    if (summaryTable) summaryTable.style.display = "";
-    if (tbody) {
-      tbody.innerHTML = "";
-      if (!data.reports || data.reports.length === 0) {
-        tbody.innerHTML =
-          '<tr><td colspan="6" style="text-align:center; padding:20px; color:var(--text-muted);">No records found in this shift.</td></tr>';
-      } else {
-        data.reports.forEach((rep) => {
-          const tr = document.createElement("tr");
-          const inc = parseFloat(rep.total_income) || 0;
-          const exp = parseFloat(rep.total_expense) || 0;
-          const net = inc - exp;
-          const netColor = net >= 0 ? "var(--success)" : "var(--danger)";
-          tr.innerHTML = `
-                    <td style="font-weight:bold;">${escapeHtml(rep.cashier_name || "System Technician")}</td>
-                    <td style="text-align:center;">${rep.income_count || 0}</td>
-                    <td style="text-align:center;">${rep.expense_count || 0}</td>
-                    <td style="text-align:right; color:var(--success);">UGX ${inc.toLocaleString()}</td>
-                    <td style="text-align:right; color:var(--danger);">UGX ${exp.toLocaleString()}</td>
-                    <td style="text-align:right; font-weight:bold; color:${netColor};">UGX ${net.toLocaleString()}</td>
-                `;
-          tbody.appendChild(tr);
-        });
-      }
-    }
-
-    const txList = data.transactions || [];
-    const waitersList = data.waiters || [];
-
-    // Aggregate summary fields across the tapped shift
-    let aggCashSales = 0;
-    let aggMomoSales = 0;
-    let aggTotalSales = 0;
-    let aggTotalIncome = 0;
-    let aggTotalExpense = 0;
-    if (data.reports) {
-      data.reports.forEach((r) => {
-        aggCashSales += parseFloat(r.cash_sales) || 0;
-        aggMomoSales += parseFloat(r.momo_sales) || 0;
-        aggTotalSales += parseFloat(r.total_sales) || 0;
-        aggTotalIncome += parseFloat(r.total_income) || 0;
-        aggTotalExpense += parseFloat(r.total_expense) || 0;
-      });
-    }
-
-    const grandNet = aggTotalIncome - aggTotalExpense;
-
-    // Store for print function
-    window._lastReportData = {
-      txList,
-      shifts: activeShifts,
-      waiters: waitersList,
-      start,
-      end,
-      cashierLabel: activeShifts[0]?.cashier_name || cashierLabel,
-      totalIncome: aggTotalIncome,
-      totalExpense: aggTotalExpense,
-      grandNet,
-      cashSales: aggCashSales,
-      momoSales: aggMomoSales,
-      totalSales: aggTotalSales,
-    };
-
-    const shiftCardsHtml = activeShifts.length
-      ? `<div style="display:flex; gap:10px; flex-wrap:wrap; margin-top:12px;">
-          ${activeShifts
-            .map((s) => {
-              const sid = s.id || s.shift_id;
-              const isOpen = !s.end_time || s.status === "OPEN";
-              return `<div style="padding:12px 16px; border-radius:10px; border:1px solid ${isOpen ? "rgba(16,185,129,0.4)" : "var(--border)"}; background:var(--surface); font-size:0.84rem; min-width:280px;">
-                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:4px;">
-                  <strong style="color:var(--primary); font-size:0.95rem;">Shift #${sid}</strong>
-                  <span style="font-size:0.7rem; font-weight:800; padding:2px 9px; border-radius:999px; background:${isOpen ? "rgba(16,185,129,0.16)" : "rgba(100,116,139,0.18)"}; color:${isOpen ? "#10b981" : "var(--text-muted)"};">${isOpen ? "ACTIVE" : "CLOSED"}</span>
-                </div>
-                <div>Cashier: <strong>${escapeHtml(s.cashier_name || "Cashier")}</strong></div>
-                <div style="color:var(--text-muted); margin-top:2px;">Time: <strong>${formatDisplayDate(s.start_time, true)}</strong> &rarr; <strong>${s.end_time ? formatDisplayDate(s.end_time, true) : "ACTIVE"}</strong></div>
-                <div style="margin-top:6px; display:flex; gap:14px; font-size:0.8rem;">
-                  <span>Start Cash: <strong>UGX ${Number(s.start_cash || 0).toLocaleString()}</strong></span>
-                  <span>Total Sales: <strong>UGX ${Number(s.total_sales || 0).toLocaleString()}</strong></span>
-                </div>
-              </div>`;
-            })
-            .join("")}
-        </div>`
-      : "";
-
-    const waiterPillsHtml = waitersList.length
-      ? `<div style="margin-top:12px; display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
-          <span style="font-size:0.8rem; font-weight:700; color:var(--text-muted);">Waiters / Staff on Shift:</span>
-          ${waitersList
-            .map(
-              (w) =>
-                `<span style="font-size:0.78rem; padding:4px 10px; border-radius:999px; background:rgba(99,102,241,0.10); border:1px solid rgba(99,102,241,0.25); color:var(--text);">
-                  <strong>${escapeHtml(w.waiter_name)}</strong>: ${w.orders_count} order${Number(w.orders_count) === 1 ? "" : "s"} (UGX ${Number(w.total_amount || 0).toLocaleString()})
-                </span>`
-            )
-            .join("")}
-        </div>`
-      : "";
-
-    let txRows = "";
-    txList.forEach((tx) => {
-      const isIncome = tx.type === "INCOME" || tx.type === "FLOAT_IN" || tx.type === "CASH_IN";
-      const color = isIncome ? "#10b981" : "#ef4444";
-      const sign = isIncome ? "+" : "-";
-      const typeLabel = tx.type === "FLOAT_IN" ? "Opening Float" : tx.type === "CASH_IN" ? "Cash In" : tx.type;
-      const rn = formatDocNo("RCPT", tx.receipt_no || tx.id);
-      const waiterCell = tx.served_by
-        ? `<strong style="color:var(--primary);">${escapeHtml(tx.served_by)}</strong>`
-        : '<span style="color:var(--text-muted);">—</span>';
-      txRows += `
-        <tr data-tx-id="${tx.id}" style="cursor:pointer;" onclick="if(typeof selectTxRow==='function')selectTxRow(this)">
-          <td style="padding:6px 8px; border-bottom:1px solid var(--border); font-family:monospace; color:var(--primary);">${rn}</td>
-          <td style="padding:6px 8px; border-bottom:1px solid var(--border); font-size:0.8rem;">${formatDisplayDate(tx.transaction_date, true)}</td>
-          <td style="padding:6px 8px; border-bottom:1px solid var(--border); font-size:0.8rem;">${waiterCell}</td>
-          <td style="padding:6px 8px; border-bottom:1px solid var(--border); font-size:0.8rem;">${escapeHtml(tx.cashier_name || "—")}</td>
-          <td style="padding:6px 8px; border-bottom:1px solid var(--border);">${escapeHtml(tx.description || "—")} <span style="font-size:0.75rem;color:var(--text-muted);">[${typeLabel}]</span></td>
-          <td style="padding:6px 8px; border-bottom:1px solid var(--border); font-weight:bold; color:${color}; text-align:right;">${sign}UGX ${Number(tx.amount || 0).toLocaleString()}</td>
-        </tr>`;
-    });
-
-    const shiftHeading = activeShifts.length
-      ? `Shift ${activeShifts.map((s) => "#" + (s.id || s.shift_id)).join(", ")}`
-      : `#${shiftId}`;
-    const stmtCashier = activeShifts[0]?.cashier_name || cashierLabel;
-
-    const netColor2 = grandNet >= 0 ? "#10b981" : "#ef4444";
     detailContainer.innerHTML = `
-      <div style="margin-top:20px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
-        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
-          <button type="button" class="secondary-btn" onclick="selectCashierShift('')" style="padding:7px 14px; font-size:0.82rem;">
-            <i class="fa-solid fa-arrow-left"></i> All Shifts
-          </button>
-          <h3 style="margin:0; font-size:1rem; color:var(--text);">
-            <i class="fa-solid fa-list"></i> ${shiftHeading} Statement &nbsp;|&nbsp; ${escapeHtml(stmtCashier)}
-            <span style="font-size:0.8rem; color:var(--text-muted); margin-left:8px;">${txList.length} records</span>
-          </h3>
-        </div>
-        <button data-start="${escapeHtml(start)}" data-end="${escapeHtml(end)}" data-cashier="${escapeHtml(stmtCashier)}" onclick="printCashierReport(this.dataset.start, this.dataset.end, this.dataset.cashier)" class="primary-btn" style="padding:8px 18px; font-size:0.85rem;">
-          <i class="fa-solid fa-print"></i> Print Statement
-        </button>
+      <div style="margin-top:8px; margin-bottom:10px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+        <h3 style="margin:0; font-size:1rem; color:var(--text);">
+          <i class="fa-solid fa-business-time"></i> Shifts (${shifts.length})
+        </h3>
       </div>
-      ${shiftCardsHtml}
-      ${waiterPillsHtml}
-      <div style="overflow-x:auto; margin-top:12px;">
-        <table style="width:100%; border-collapse:collapse; font-size:0.85rem;">
-          <thead>
-            <tr style="background:var(--primary); color:white;">
-              <th style="padding:8px; text-align:left;">RCPT #</th>
-              <th style="padding:8px; text-align:left;">Date & Time</th>
-              <th style="padding:8px; text-align:left;">Waiter / Served By</th>
-              <th style="padding:8px; text-align:left;">Recorded By</th>
-              <th style="padding:8px; text-align:left;">Description</th>
-              <th style="padding:8px; text-align:right;">Amount</th>
-            </tr>
-          </thead>
-          <tbody>${txRows || '<tr><td colspan="6" style="text-align:center;padding:20px;color:var(--text-muted);">No transactions on this shift.</td></tr>'}</tbody>
-          <tfoot>
-            <tr style="background:var(--surface); font-weight:bold; border-top:2px solid var(--primary);">
-              <td colspan="4" style="padding:8px;"></td>
-              <td style="padding:8px; text-align:right;">TOTAL INCOME:</td>
-              <td style="padding:8px; text-align:right; color:#10b981;">+UGX ${aggTotalIncome.toLocaleString()}</td>
-            </tr>
-            <tr style="background:var(--surface); font-weight:bold;">
-              <td colspan="4"></td>
-              <td style="padding:8px; text-align:right;">TOTAL EXPENSE:</td>
-              <td style="padding:8px; text-align:right; color:#ef4444;">-UGX ${aggTotalExpense.toLocaleString()}</td>
-            </tr>
-            <tr style="background:var(--surface); font-weight:bold; font-size:1rem;">
-              <td colspan="4"></td>
-              <td style="padding:8px; text-align:right;">NET:</td>
-              <td style="padding:8px; text-align:right; color:${netColor2};">UGX ${grandNet.toLocaleString()}</td>
-            </tr>
-          </tfoot>
-        </table>
+      <div style="display:grid; grid-template-columns:repeat(auto-fill, minmax(290px, 1fr)); gap:12px;">
+        ${shifts
+          .map((s) => {
+            const sid = s.id || s.shift_id;
+            const isOpen = !s.end_time || s.status === "OPEN";
+            const statusLabel = isOpen ? "ACTIVE" : "CLOSED";
+            const badgeBg = isOpen ? "rgba(16,185,129,0.16)" : "rgba(100,116,139,0.18)";
+            const badgeColor = isOpen ? "#10b981" : "var(--text-muted)";
+            return `<div
+              style="text-align:left; padding:14px 16px; border-radius:12px; border:1px solid ${isOpen ? "rgba(16,185,129,0.35)" : "var(--border)"}; background:var(--surface); color:var(--text); display:flex; flex-direction:column; gap:6px;">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; width:100%;">
+                <strong style="color:var(--primary); font-size:1rem;">Shift #${sid}</strong>
+                <span style="font-size:0.72rem; font-weight:800; letter-spacing:0.4px; padding:3px 10px; border-radius:999px; background:${badgeBg}; color:${badgeColor};">${statusLabel}</span>
+              </div>
+              <div style="font-size:0.88rem;">Cashier: <strong>${escapeHtml(s.cashier_name || "Cashier")}</strong></div>
+              <div style="font-size:0.8rem; color:var(--text-muted);">
+                <div>Started: <strong>${formatDisplayDate(s.start_time, true)}</strong></div>
+                <div>Ended: <strong>${s.end_time ? formatDisplayDate(s.end_time, true) : "ACTIVE"}</strong></div>
+              </div>
+              <div style="display:flex; justify-content:space-between; align-items:center; border-top:1px solid var(--border); padding-top:8px; margin-top:2px; font-size:0.82rem; width:100%;">
+                <span>Start: <strong>UGX ${Number(s.start_cash || 0).toLocaleString()}</strong></span>
+                <span>Sales: <strong style="color:#10b981;">UGX ${Number(s.total_sales || 0).toLocaleString()}</strong></span>
+              </div>
+            </div>`;
+          })
+          .join("")}
       </div>
     `;
   } catch (e) {
@@ -12798,6 +12603,8 @@ async function checkCreditorReminderBanner(preloadedGroups = null, isRefreshOnly
     if (!existingBanner) {
       document.body.appendChild(banner);
     }
+    const dbPayBanner = document.getElementById("db-payment-reminder-banner");
+    banner.style.top = dbPayBanner ? "112px" : "12px";
   } catch (e) {
     console.warn("[CreditorBanner] Failed to load reminder:", e.message);
   }
@@ -12812,6 +12619,118 @@ function dismissCreditorReminderBanner() {
   } catch (_) {}
 }
 window.dismissCreditorReminderBanner = dismissCreditorReminderBanner;
+
+function getKampalaDateParts(mockDate = null) {
+  const d = mockDate ? new Date(mockDate) : new Date();
+  try {
+    const iso = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Africa/Kampala",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(d);
+    const [year, month, day] = iso.split("-").map(Number);
+    const monthName = new Intl.DateTimeFormat("en-US", {
+      timeZone: "Africa/Kampala",
+      month: "long",
+    }).format(d);
+    return { dateKey: iso, year, month, day, monthName };
+  } catch (_) {
+    const year = d.getFullYear();
+    const month = d.getMonth() + 1;
+    const day = d.getDate();
+    const pad = (n) => String(n).padStart(2, "0");
+    return {
+      dateKey: `${year}-${pad(month)}-${pad(day)}`,
+      year,
+      month,
+      day,
+      monthName: d.toLocaleString("en-US", { month: "long" }),
+    };
+  }
+}
+
+function checkDatabasePaymentReminderBanner(mockDate = null) {
+  try {
+    const { dateKey, day, monthName } = getKampalaDateParts(mockDate);
+    const existingBanner = document.getElementById("db-payment-reminder-banner");
+    const isPaymentWindow = day === 28 || day === 29 || day === 30;
+
+    if (!isPaymentWindow) {
+      if (existingBanner) existingBanner.remove();
+      const credBanner = document.getElementById("creditor-reminder-banner");
+      if (credBanner) credBanner.style.top = "12px";
+      return false;
+    }
+
+    let wasDismissed = false;
+    try {
+      wasDismissed = sessionStorage.getItem(`db_pay_banner_dismissed_${dateKey}`) === "1";
+    } catch (_) {}
+    if (wasDismissed) {
+      if (existingBanner) existingBanner.remove();
+      return false;
+    }
+
+    const ordinal = day === 28 ? "28th" : day === 29 ? "29th" : "30th";
+    const urgencyLabel = day === 30 ? "Final Reminder Day (30th)" : `${monthName} ${ordinal}`;
+    const bgGradient =
+      day === 30
+        ? "linear-gradient(135deg,#991b1b,#dc2626)"
+        : "linear-gradient(135deg,#b45309,#d97706)";
+
+    const banner = existingBanner || document.createElement("div");
+    banner.id = "db-payment-reminder-banner";
+    banner.setAttribute("role", "alert");
+    banner.style.cssText = `
+      position:fixed; top:12px; left:50%; transform:translateX(-50%);
+      width:min(94vw, 900px); z-index:99995;
+      background:${bgGradient}; color:#fff;
+      padding:14px 18px; border-radius:12px;
+      box-shadow:0 12px 32px rgba(0,0,0,0.38);
+      border:1px solid rgba(255,255,255,0.28);
+    `;
+    banner.innerHTML = `
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:14px; flex-wrap:wrap;">
+        <div style="flex:1; min-width:240px;">
+          <div style="display:flex; align-items:center; gap:8px; font-weight:800; font-size:0.98rem; margin-bottom:4px;">
+            <i class="fa-solid fa-database" style="color:#FEF08A;"></i>
+            <span>Database Payment Reminder — ${escapeHtml(urgencyLabel)}</span>
+          </div>
+          <div style="font-size:0.85rem; opacity:0.96; line-height:1.4;">
+            Please pay for your database on time (<strong>28th, 29th &amp; 30th</strong> of every month) to avoid service interruptions or inconveniences.
+          </div>
+        </div>
+        <button type="button" onclick="dismissDatabasePaymentReminderBanner('${dateKey}')"
+          style="background:rgba(255,255,255,0.2); border:1px solid rgba(255,255,255,0.42); color:#fff; padding:8px 14px; border-radius:8px; cursor:pointer; font-size:0.82rem; font-weight:800; white-space:nowrap;">
+          Dismiss
+        </button>
+      </div>
+    `;
+    if (!existingBanner) {
+      document.body.appendChild(banner);
+    }
+    const credBanner = document.getElementById("creditor-reminder-banner");
+    if (credBanner) credBanner.style.top = "112px";
+    return true;
+  } catch (e) {
+    console.warn("[DatabasePaymentBanner] Error:", e.message);
+    return false;
+  }
+}
+window.checkDatabasePaymentReminderBanner = checkDatabasePaymentReminderBanner;
+
+function dismissDatabasePaymentReminderBanner(dateKey) {
+  const el = document.getElementById("db-payment-reminder-banner");
+  if (el) el.remove();
+  const credBanner = document.getElementById("creditor-reminder-banner");
+  if (credBanner) credBanner.style.top = "12px";
+  try {
+    const key = dateKey || getKampalaDateParts().dateKey;
+    sessionStorage.setItem(`db_pay_banner_dismissed_${key}`, "1");
+  } catch (_) {}
+}
+window.dismissDatabasePaymentReminderBanner = dismissDatabasePaymentReminderBanner;
 
 function goToCreditsFromBanner() {
   const posBtn = document.querySelector('[data-target="pos-terminal"]');

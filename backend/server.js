@@ -247,25 +247,30 @@ setInterval(
   10 * 60 * 1000,
 );
 
-// 0. System Diagnostics
+// 0. System Diagnostics (cached 60s + ?ping=1 fast-path to keep DB usage minimal)
+let _cachedSystemDbStatus = "connected";
+let _cachedSystemDbCheckedAt = 0;
 app.get("/api/system/status", async (req, res) => {
-  let dbStatus = "connected";
-  if (db.pool) {
+  const skipDb = req.query.ping === "1" || req.query.skip_db === "1";
+  const now = Date.now();
+  if (!skipDb && db.pool && now - _cachedSystemDbCheckedAt > 60000) {
     try {
-      // Direct pool query with strict 2.5s timeout so health check NEVER hangs or blocks
       await Promise.race([
         db.pool.query("SELECT 1"),
         new Promise((_, reject) => setTimeout(() => reject(new Error("DB ping timeout")), 2500))
       ]);
+      _cachedSystemDbStatus = "connected";
+      _cachedSystemDbCheckedAt = now;
     } catch (e) {
-      dbStatus = "reconnecting";
+      _cachedSystemDbStatus = "reconnecting";
+      _cachedSystemDbCheckedAt = now;
     }
   }
 
   // Always return 200 so Render/Cloud health checks do NOT terminate or cycle the container
   res.json({
     status: "ok",
-    dbStatus: dbStatus,
+    dbStatus: _cachedSystemDbStatus,
     dbType: db.pool ? "postgres" : "sqlite",
     version: "1.0.0 (Enterprise)",
     host: os.hostname(),
@@ -4724,17 +4729,16 @@ app.get("/api/pos_orders/tx/:transaction_id", authenticateToken, (req, res) => {
 app.get("/api/reports/sme-cashier", authenticateToken, (req, res) => {
   const schema = req.tenantSchema || getSchema();
   asyncLocalStorage.run(schema, () => {
-    const { start_date, end_date, cashier_id, shift_id } = req.query;
+    const { start_date, end_date, cashier_id } = req.query;
     if (!start_date || !end_date)
       return res.status(400).json({ error: "Start and end dates required" });
 
     // Convert user-supplied local Uganda dates (UTC+3) to ISO bounds
     const { startIso, endIso } = getUgandaDateRangeIso(start_date, end_date);
 
-    // Fetch all cashier_shifts overlapping the requested date window (for dropdown & shift context)
     const allShiftParams = [endIso, startIso];
     let allShiftSql = `
-      SELECT cs.*,
+      SELECT cs.id, cs.cashier_id, cs.start_time, cs.end_time, cs.start_cash, cs.counted_cash, cs.total_sales, cs.status,
              CASE WHEN cs.cashier_id = 9999 THEN 'System Technician' ELSE COALESCE(NULLIF(e.nickname,''), e.first_name || ' ' || e.last_name) END AS cashier_name
       FROM cashier_shifts cs
       LEFT JOIN employees e ON cs.cashier_id = e.id
@@ -4744,224 +4748,38 @@ app.get("/api/reports/sme-cashier", authenticateToken, (req, res) => {
       allShiftSql += ` AND cs.cashier_id = ?`;
       allShiftParams.push(cashier_id);
     }
-    allShiftSql += ` ORDER BY (CASE WHEN cs.start_time IS NULL THEN 1 ELSE 0 END) ASC, cs.start_time DESC, cs.id DESC`;
+    allShiftSql += ` ORDER BY (CASE WHEN cs.start_time IS NULL THEN 1 ELSE 0 END) ASC, cs.start_time DESC, cs.id DESC LIMIT 50`;
 
     ensureCashierShiftsSchema(() => {
       db.all(allShiftSql, allShiftParams, async (shiftErr, allMatchingShifts) => {
-        const availableShifts = shiftErr ? [] : (allMatchingShifts || []);
-        const targetShifts = shift_id
-          ? availableShifts.filter((s) => String(s.id) === String(shift_id))
-          : availableShifts;
-
-        // If specific shift(s) apply, query the full shift window(s) for ALL transactions on those shift(s)
+        if (shiftErr) return res.status(500).json({ error: shiftErr.message });
+        const availableShifts = allMatchingShifts || [];
         const toIso = (d) => (d instanceof Date ? d.toISOString() : String(d || ""));
-        const nowIso = new Date().toISOString();
-        const shiftWindows = targetShifts.map((s) => ({
-          id: s.id,
-          cashier_id: s.cashier_id,
-          cashier_name: s.cashier_name || `Staff #${s.cashier_id}`,
-          start: toIso(s.start_time),
-          end: s.end_time ? toIso(s.end_time) : nowIso,
-          raw: s,
-        }));
 
-        // Populate live reconciliation totals for any OPEN shift in targetShifts
+        // Minimal DB work: closed shifts already store total_sales; only OPEN shifts run 1 tiny aggregate
         const enrichedShifts = await Promise.all(
           availableShifts.map(async (s) => {
-            if (s.status === "OPEN" || s.total_sales === null || s.total_sales === undefined) {
-              const live = await computeShiftSummary(s.start_time, s.end_time || null, s.start_cash || 0, s.counted_cash ?? null, s.cashier_id);
-              return { ...s, ...live, shift_id: s.id };
+            if ((s.status === "OPEN" || !s.end_time) && (s.total_sales === null || s.total_sales === undefined || Number(s.total_sales) === 0)) {
+              const sStart = toIso(s.start_time);
+              const openSales = sStart
+                ? await new Promise((resolve) => {
+                    db.get(
+                      "SELECT COALESCE(SUM(total_amount), 0) AS total_sales FROM pos_orders WHERE order_date >= ?",
+                      [sStart],
+                      (e, row) => resolve(e ? 0 : Number(row?.total_sales || 0))
+                    );
+                  })
+                : 0;
+              return { ...s, shift_id: s.id, total_sales: openSales };
             }
             return { ...s, shift_id: s.id };
           })
         );
 
-        // If no specific shift is tapped yet, return ONLY the list of shifts (no mixed transactions list)
-        if (!shift_id) {
-          return res.json({
-            shifts: enrichedShifts,
-            reports: [],
-            transactions: [],
-            waiters: [],
-            selected_shifts: [],
-          });
-        }
-
-        if (shiftWindows.length === 0) {
-          return res.json({
-            shifts: enrichedShifts,
-            reports: [],
-            transactions: [],
-            waiters: [],
-            selected_shifts: [],
-          });
-        }
-
-        const makeWindowClause = (col) =>
-          shiftWindows.map(() => `(${col} >= ? AND ${col} <= ?)`).join(" OR ");
-        const windowParams = shiftWindows.flatMap((w) => [w.start, w.end]);
-
-        // ── 1. POS orders: aggregate sales across exact shift window(s) (all staff/waiters on shift)
-        const posParams = [...windowParams];
-        const posWhere = `(${makeWindowClause("po.order_date")})`;
-        const posSql = `
-    SELECT
-      po.cashier_id,
-      COUNT(po.id) as orders_count,
-      COUNT(CASE WHEN po.payment_method NOT IN ('CREDIT', 'COD', 'INVOICE') OR COALESCE(po.amount_paid, 0) > 0 THEN po.id END) as income_count,
-      COALESCE(SUM(po.total_amount), 0) as total_sales,
-      COALESCE(SUM(CASE
-        WHEN (po.payment_method = 'CASH' OR po.payment_method = 'DISCOUNT') THEN po.total_amount
-        WHEN po.payment_method = 'SPLIT' THEN COALESCE(po.split_cash_amount, 0)
-        WHEN po.payment_method = 'CREDIT' THEN COALESCE(po.amount_paid, 0)
-        ELSE 0 END), 0) as cash_sales,
-      COALESCE(SUM(CASE
-        WHEN po.payment_method = 'MOBILE MONEY' THEN po.total_amount
-        WHEN po.payment_method = 'SPLIT' AND (po.split_second_method = 'MOBILE MONEY' OR po.split_second_method = 'MOMO') THEN COALESCE(po.split_second_amount, 0)
-        ELSE 0 END), 0) as momo_sales,
-      COALESCE(SUM(CASE
-        WHEN po.payment_method = 'CREDIT' THEN COALESCE(po.amount_paid, 0)
-        WHEN po.payment_method IN ('COD', 'INVOICE') THEN 0
-        WHEN po.payment_method = 'DISCOUNT' THEN po.total_amount
-        WHEN po.payment_method = 'SPLIT' THEN (COALESCE(po.split_cash_amount, 0) + CASE WHEN po.split_second_method NOT IN ('CREDIT', 'COD', 'INVOICE') THEN COALESCE(po.split_second_amount, 0) ELSE 0 END)
-        ELSE po.total_amount
-      END), 0) as total_income
-    FROM pos_orders po
-    WHERE ${posWhere}
-    GROUP BY po.cashier_id
-  `;
-
-        // ── 2. Transactions: expenses + manual income across exact shift window(s)
-        const txParams = [...windowParams];
-        const txWhere = `(${makeWindowClause("tx.transaction_date")})`;
-        const txSql = `
-    SELECT
-      tx.recorded_by as cashier_id,
-      COUNT(CASE WHEN tx.type = 'EXPENSE' THEN 1 END) as expense_count,
-      COALESCE(SUM(CASE WHEN tx.type = 'EXPENSE' THEN tx.amount ELSE 0 END), 0) as total_expense,
-      COALESCE(SUM(CASE WHEN tx.type = 'INCOME' AND tx.description NOT LIKE 'POS Sale%' AND tx.description NOT LIKE '%Opening Cash%' THEN tx.amount ELSE 0 END), 0) as manual_income
-    FROM transactions tx
-    WHERE ${txWhere}
-    GROUP BY tx.recorded_by
-  `;
-
-        // ── 3. Detail: ALL transactions on the tapped shift (including waiter & staff names)
-        const detailParams = [...windowParams];
-        const detailWhere = `(${makeWindowClause("t.transaction_date")})`;
-        const detailSql = `
-    SELECT
-      t.id, t.transaction_date, t.amount, t.type, t.description, t.payment_status, t.recorded_by,
-      CASE WHEN t.recorded_by = 9999 THEN 'System Technician' ELSE COALESCE(NULLIF(e.nickname,''), e.first_name || ' ' || e.last_name) END AS cashier_name,
-      COALESCE(NULLIF(TRIM(p.served_by), ''), NULLIF(TRIM(ew.nickname), ''), NULLIF(TRIM(ew.first_name || ' ' || ew.last_name), ''), '') AS served_by,
-      COALESCE(p.payment_method, '') AS payment_method,
-      COALESCE(t.receipt_no, t.id) AS receipt_no
-    FROM transactions t
-    LEFT JOIN employees e ON t.recorded_by = e.id
-    LEFT JOIN pos_orders p ON p.transaction_id = t.id
-    LEFT JOIN employees ew ON p.waiter_id = ew.id
-    WHERE ${detailWhere}
-    ORDER BY t.transaction_date ASC, t.id ASC
-  `;
-
-        // ── 4. Waiters breakdown across all POS orders during this shift window
-        const waiterSql = `
-    SELECT
-      COALESCE(NULLIF(TRIM(po.served_by), ''), NULLIF(TRIM(ew.nickname), ''), NULLIF(TRIM(ew.first_name), ''), NULLIF(TRIM(ec.first_name), ''), 'Staff') AS waiter_name,
-      COUNT(po.id) AS orders_count,
-      COALESCE(SUM(po.total_amount), 0) AS total_amount
-    FROM pos_orders po
-    LEFT JOIN employees ew ON po.waiter_id = ew.id
-    LEFT JOIN employees ec ON po.cashier_id = ec.id
-    WHERE ${posWhere}
-    GROUP BY waiter_name
-    ORDER BY orders_count DESC, total_amount DESC
-  `;
-
-        db.all(posSql, posParams, (err, posRows) => {
-          if (err) return res.status(500).json({ error: err.message });
-          db.all(txSql, txParams, (err2, txRows) => {
-            if (err2) return res.status(500).json({ error: err2.message });
-            db.all(detailSql, detailParams, (err3, detailRows) => {
-              if (err3) return res.status(500).json({ error: err3.message });
-              db.all(waiterSql, posParams, (errW, waiterRows) => {
-
-              // Deduplicate by t.id cleanly and tag each transaction with its shift window
-              const seenTxIds = new Set();
-              const finalDetails = (detailRows || []).reduce((acc, row) => {
-                if (seenTxIds.has(row.id)) return acc;
-                seenTxIds.add(row.id);
-                const txIso = toIso(row.transaction_date);
-                const matched = shiftWindows.find((w) => txIso >= w.start && txIso <= w.end) || shiftWindows[0];
-                acc.push({
-                  ...row,
-                  shift_id: matched.id,
-                  shift_start: matched.start,
-                  shift_end: matched.raw.end_time ? matched.end : null,
-                  shift_cashier: matched.cashier_name,
-                });
-                return acc;
-              }, []);
-
-              // Merge POS + transaction rows by cashier_id; resolve names from employees table
-              db.all("SELECT id, first_name, last_name, nickname, role FROM employees", [], (err4, emps) => {
-                const empMap = new Map((emps || []).map(e => [e.id, e]));
-                const summaryMap = new Map();
-
-                const getOrCreate = (cid) => {
-                  const key = String(cid);
-                  if (!summaryMap.has(key)) {
-                    const emp = empMap.get(Number(cid));
-                    let name = "System Technician";
-                    if (Number(cid) !== 9999) {
-                      name = (emp && (emp.nickname || `${emp.first_name || ""} ${emp.last_name || ""}`.trim())) || `Staff #${cid}`;
-                    }
-                    summaryMap.set(key, {
-                      recorded_by: cid,
-                      cashier_name: name,
-                      income_count: 0,
-                      expense_count: 0,
-                      total_income: 0,
-                      total_expense: 0,
-                      cash_sales: 0,
-                      momo_sales: 0,
-                      total_sales: 0
-                    });
-                  }
-                  return summaryMap.get(key);
-                };
-
-                (posRows || []).forEach(p => {
-                  if (p.cashier_id == null) return;
-                  const s = getOrCreate(p.cashier_id);
-                  s.income_count += Number(p.income_count || 0);
-                  s.total_income += Number(p.total_income || 0);
-                  s.cash_sales   += Number(p.cash_sales   || 0);
-                  s.momo_sales   += Number(p.momo_sales   || 0);
-                  s.total_sales  += Number(p.total_sales  || 0);
-                });
-
-                (txRows || []).forEach(t => {
-                  if (t.cashier_id == null) return;
-                  const s = getOrCreate(t.cashier_id);
-                  s.expense_count += Number(t.expense_count || 0);
-                  s.total_expense += Number(t.total_expense || 0);
-                  s.total_income  += Number(t.manual_income || 0);
-                });
-
-                const reports = Array.from(summaryMap.values())
-                  .sort((a, b) => b.total_income - a.total_income);
-
-                res.json({
-                  reports,
-                  transactions: finalDetails,
-                  shifts: enrichedShifts,
-                  waiters: errW ? [] : (waiterRows || []),
-                  selected_shifts: targetShifts.map((s) => s.id),
-                });
-              });
-              });
-            });
-          });
+        res.json({
+          shifts: enrichedShifts,
+          reports: [],
+          transactions: [],
         });
       });
     });
@@ -5983,15 +5801,16 @@ app.get("/api/alerts/low-stock", authenticateToken, (req, res) => {
 let _radarTimeoutRunning = false;
 let _radarNeedsSweep = true; // Run once after startup to clear stale ONLINE devices, then only after pings
 let _lastDevicePingAt = 0;
+const _devicePingCache = new Map();
 setInterval(() => {
   if (_radarTimeoutRunning || !_radarNeedsSweep) return;
   _radarTimeoutRunning = true;
-  const idleLongEnough = Date.now() - _lastDevicePingAt > 150000;
-  // Mark devices as OFFLINE if they haven't been seen in 120 seconds
+  const idleLongEnough = Date.now() - _lastDevicePingAt > 360000;
+  // Mark devices as OFFLINE if they haven't been seen in 300 seconds
   asyncLocalStorage.run("public", () => {
     db.run(
       `UPDATE devices SET status = 'OFFLINE' 
-              WHERE status = 'ONLINE' AND last_seen < datetime('now', '-120 seconds')`,
+              WHERE status = 'ONLINE' AND last_seen < datetime('now', '-300 seconds')`,
       function (err) {
         _radarTimeoutRunning = false;
         if (err) return;
@@ -6002,7 +5821,7 @@ setInterval(() => {
       },
     );
   });
-}, 60000);
+}, 120000);
 
 app.post("/api/devices/ping", (req, res) => {
   _radarNeedsSweep = true;
@@ -6024,6 +5843,15 @@ app.post("/api/devices/ping", (req, res) => {
   // If still local loopback, use the client-reported IP if available
   if ((ip === "127.0.0.1" || ip === "::1" || ip === "0.0.0.0") && client_ip) ip = client_ip;
   const schema = (company_schema || "public").toLowerCase();
+
+  // Deduplicate rapid pings per device_id in memory so active tabs don't flood DB writes
+  const cached = device_id ? _devicePingCache.get(device_id) : null;
+  const nowMs = Date.now();
+  if (cached && nowMs - cached.ts < 120000 && cached.schema === schema && cached.ip === ip) {
+    return res.json({ message: "Ping cached" });
+  }
+  if (device_id) _devicePingCache.set(device_id, { ts: nowMs, schema, ip });
+
   asyncLocalStorage.run("public", () => {
     db.run(
       `INSERT INTO devices (device_id, device_name, device_type, ip_address, status, last_seen, company_schema) 
@@ -6033,7 +5861,7 @@ app.post("/api/devices/ping", (req, res) => {
       [device_id, device_name, device_type, ip, schema, ip, schema],
       (err) => {
         if (err) return res.status(500).json({ error: err.message });
-        io.emit("db_updated", { module: "devices" });
+        if (!cached) emitToTenant(schema, "db_updated", { module: "devices" });
         res.json({ message: "Ping recorded" });
       },
     );
@@ -6532,8 +6360,8 @@ setInterval(async () => {
   } catch (e) {
     const msg = e.message || "";
     if (msg.includes("not configured") || msg.includes("missing")) {
-      // Avoid hammering app_settings when Gmail isn't configured; re-check every 15 mins or on save
-      _emailNotConfiguredUntil = Date.now() + 15 * 60 * 1000;
+      // Avoid hammering app_settings when Gmail isn't configured; re-check every 60 mins or on save
+      _emailNotConfiguredUntil = Date.now() + 60 * 60 * 1000;
     } else {
       console.error("[EMAIL BG]", msg);
     }
