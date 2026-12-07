@@ -4521,12 +4521,10 @@ function canUserAdjustPendingOrder(user, order) {
 
 function canUserCancelPendingOrder(user) {
   const role = String(user?.role || "").trim().toUpperCase();
-  const is000Admin = Boolean(user?.prefix && String(user.prefix).endsWith("000"));
   return Boolean(
     ["ADMIN", "SUPERVISOR", "CEO", "TECH"].includes(role) ||
       role.includes("ADMIN") ||
       role.includes("SUPERVISOR") ||
-      is000Admin ||
       user?.name === "System Technician"
   );
 }
@@ -4583,20 +4581,26 @@ app.put("/api/pos_orders/:id/items", authenticateToken, async (req, res) => {
         const existRes = await q("SELECT * FROM order_items WHERE pos_order_id = ?", [posOrderId]);
         const existingItems = existRes.rows || [];
 
-        // Map existing quantities by product_id
+        // Map existing quantities by product_id (and by name for custom items without product_id)
         const existingQtyByPid = {};
         const existingNamesByPid = {};
+        const existingQtyByCustomName = {};
         for (const oldItem of existingItems) {
           const pid = oldItem.product_id;
+          const qVal = parseInt(oldItem.qty, 10) || 0;
           if (pid) {
-            existingQtyByPid[pid] = (existingQtyByPid[pid] || 0) + (parseInt(oldItem.qty) || 0);
+            existingQtyByPid[pid] = (existingQtyByPid[pid] || 0) + qVal;
             existingNamesByPid[pid] = oldItem.product_name;
+          } else {
+            const cname = String(oldItem.product_name || "").trim().toLowerCase();
+            if (cname) existingQtyByCustomName[cname] = (existingQtyByCustomName[cname] || 0) + qVal;
           }
         }
 
-        // Map new quantities by product_id
+        // Map new quantities by product_id (and custom name fallback)
         const newQtyByPid = {};
         const newNamesByPid = {};
+        const newQtyByCustomName = {};
         newTotal = 0;
         for (const item of items) {
           const pid = item.product_id || item.id;
@@ -4606,6 +4610,9 @@ app.put("/api/pos_orders/:id/items", authenticateToken, async (req, res) => {
           if (pid) {
             newQtyByPid[pid] = (newQtyByPid[pid] || 0) + qty;
             newNamesByPid[pid] = item.product_name || item.name;
+          } else {
+            const cname = String(item.product_name || item.name || "").trim().toLowerCase();
+            if (cname) newQtyByCustomName[cname] = (newQtyByCustomName[cname] || 0) + qty;
           }
         }
 
@@ -4620,6 +4627,17 @@ app.put("/api/pos_orders/:id/items", authenticateToken, async (req, res) => {
               const itemName = existingNamesByPid[pidStr] || `Product #${pid}`;
               const err = new Error(
                 `Cannot reduce "${itemName}" from ${origQty} to ${newQty}. ` +
+                `Only Admin or Supervisor can reduce or remove already-saved order items; waiters and cashiers can only add more items.`
+              );
+              err.statusCode = 403;
+              throw err;
+            }
+          }
+          for (const [cname, origQty] of Object.entries(existingQtyByCustomName)) {
+            const newQty = newQtyByCustomName[cname] || 0;
+            if (newQty < origQty) {
+              const err = new Error(
+                `Cannot reduce "${cname}" from ${origQty} to ${newQty}. ` +
                 `Only Admin or Supervisor can reduce or remove already-saved order items; waiters and cashiers can only add more items.`
               );
               err.statusCode = 403;
