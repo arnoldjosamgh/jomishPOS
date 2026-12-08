@@ -4495,8 +4495,9 @@ function _canCancelPendingOrder() {
 
 function _getPendingOrderItemKey(item) {
   if (!item) return "";
-  const pid = item.product_id || item.id;
-  if (pid !== null && pid !== undefined && pid !== "") return `pid:${pid}`;
+  const rawPid = item.product_id ?? item.id;
+  const numPid = rawPid && !isNaN(Number(rawPid)) && Number(rawPid) > 0 ? Number(rawPid) : null;
+  if (numPid) return `pid:${numPid}`;
   return `name:${String(item.name || item.product_name || "").trim().toLowerCase()}`;
 }
 
@@ -4504,9 +4505,17 @@ function _getEditOrigQty(item) {
   if (!_editOrderOriginalQtys) return 0;
   const key = _getPendingOrderItemKey(item);
   if (key && _editOrderOriginalQtys[key] !== undefined) return Number(_editOrderOriginalQtys[key]) || 0;
-  const pid = item ? (item.product_id || item.id) : null;
-  if (pid && _editOrderOriginalQtys[pid] !== undefined) return Number(_editOrderOriginalQtys[pid]) || 0;
+  const rawPid = item ? (item.product_id ?? item.id) : null;
+  if (rawPid && !isNaN(Number(rawPid)) && _editOrderOriginalQtys[rawPid] !== undefined) {
+    return Number(_editOrderOriginalQtys[rawPid]) || 0;
+  }
   return 0;
+}
+
+function _getCartQtyForItemKey(item) {
+  const targetKey = _getPendingOrderItemKey(item);
+  if (!targetKey || !Array.isArray(posCart)) return Number(item?.qty) || 0;
+  return posCart.reduce((sum, ci) => (_getPendingOrderItemKey(ci) === targetKey ? sum + (Number(ci.qty) || 0) : sum), 0);
 }
 
 function _isLockedPendingOrderCart() {
@@ -4514,7 +4523,7 @@ function _isLockedPendingOrderCart() {
 }
 
 function updateCartQty(id, delta) {
-  const item = posCart.find((i) => i.id === id);
+  const item = posCart.find((i) => String(i.id) === String(id));
   if (!item) return;
 
   const isLockedCart = _isLockedPendingOrderCart();
@@ -4523,7 +4532,8 @@ function updateCartQty(id, delta) {
   // In edit / pending checkout mode: ONLY Admin & Supervisor can reduce below the already-saved quantity; Waiter & Cashier can only add more
   if (isLockedCart && delta < 0 && !canReduceSaved) {
     const origQty = _getEditOrigQty(item);
-    if (origQty > 0 && item.qty - 1 < origQty) {
+    const totalForKey = _getCartQtyForItemKey(item);
+    if (origQty > 0 && totalForKey - 1 < origQty) {
       showToast(`Only Admin or Supervisor can reduce already-saved items. You can only add more products.`, "warning");
       return;
     }
@@ -4559,30 +4569,32 @@ function updateCartQty(id, delta) {
 window.removeFromCart = function (id) {
   const isLockedCart = _isLockedPendingOrderCart();
   const canReduceSaved = _canCancelPendingOrder();
+  const item = posCart.find((i) => String(i.id) === String(id));
 
   // In edit / pending checkout mode: ONLY Admin & Supervisor can remove items that existed before editing; Waiter & Cashier can only add more
   if (isLockedCart && !canReduceSaved) {
-    const item = posCart.find((i) => i.id === id);
     const origQty = _getEditOrigQty(item);
     if (origQty > 0) {
-      showToast(`Only Admin or Supervisor can remove already-saved items. You can only add more products.`, "warning");
-      return;
+      const remainingIfRemoved = _getCartQtyForItemKey(item) - (Number(item?.qty) || 0);
+      if (remainingIfRemoved < origQty) {
+        showToast(`Only Admin or Supervisor can remove already-saved items. You can only add more products.`, "warning");
+        return;
+      }
     }
   }
   if (posCart.length <= 1) {
     showToast("An order must have at least one item. Tap Cancel Order to void it and restore stock.", "warning");
     return;
   }
-  const item = posCart.find((i) => i.id === id);
   const name = item ? item.name : "Item";
-  posCart = posCart.filter((i) => i.id !== id);
+  posCart = posCart.filter((i) => String(i.id) !== String(id));
   showToast(`Removed "${name}" from order`, "info");
   renderCart();
 };
 
 function setCartQty(id, val) {
   const qty = parseInt(val, 10);
-  const item = posCart.find((i) => i.id === id);
+  const item = posCart.find((i) => String(i.id) === String(id));
   if (!item) return;
 
   const isLockedCart = _isLockedPendingOrderCart();
@@ -4592,8 +4604,10 @@ function setCartQty(id, val) {
   if (isLockedCart && item && !canReduceSaved) {
     const origQty = _getEditOrigQty(item);
     if (origQty > 0) {
-      if (isNaN(qty) || qty < origQty) {
-        item.qty = origQty;
+      const otherRowsQty = Math.max(0, _getCartQtyForItemKey(item) - (Number(item.qty) || 0));
+      const minForRow = Math.max(1, origQty - otherRowsQty);
+      if (isNaN(qty) || qty < minForRow) {
+        item.qty = minForRow;
         showToast(`Only Admin or Supervisor can set "${item.name}" below its saved quantity of ${origQty}.`, "warning");
         renderCart();
         return;
@@ -4640,9 +4654,13 @@ function renderCart() {
   posCart.forEach((item) => {
     subtotal += item.price * item.qty;
     const origQty = isLockedCart ? _getEditOrigQty(item) : 0;
-    const lockMinus = isLockedCart && !canReduceSaved && origQty > 0 && item.qty <= origQty;
-    const lockRemove = isLockedCart && !canReduceSaved && origQty > 0;
-    const minQty = (isLockedCart && !canReduceSaved && origQty > 0) ? origQty : 1;
+    const totalForKey = isLockedCart ? _getCartQtyForItemKey(item) : Number(item.qty || 0);
+    const otherRowsQty = Math.max(0, totalForKey - (Number(item.qty) || 0));
+    const minForRow = Math.max(1, origQty - otherRowsQty);
+    const lockMinus = isLockedCart && !canReduceSaved && origQty > 0 && totalForKey <= origQty;
+    const lockRemove = isLockedCart && !canReduceSaved && origQty > 0 && otherRowsQty < origQty;
+    const minQty = (isLockedCart && !canReduceSaved && origQty > 0) ? minForRow : 1;
+    const jsIdArg = JSON.stringify(item.id).replace(/"/g, "&quot;");
     const el = document.createElement("div");
     el.className = "cart-item";
     const thumbHtml =
@@ -4655,13 +4673,13 @@ function renderCart() {
                 <div class="cart-item-info"><strong>${item.name}</strong><span>UGX ${item.price.toFixed(0)}</span></div>
             </div>
             <div class="cart-item-controls">
-                <button class="qty-btn" onclick="updateCartQty(${item.id}, -1)" ${lockMinus ? 'disabled style="opacity:0.35;cursor:not-allowed;" title="Only Admin or Supervisor can reduce saved items"' : ''}>-</button>
+                <button class="qty-btn" onclick="updateCartQty(${jsIdArg}, -1)" ${lockMinus ? 'disabled style="opacity:0.35;cursor:not-allowed;" title="Only Admin or Supervisor can reduce saved items"' : ''}>-</button>
                 <input type="number" min="${minQty}" value="${item.qty}" 
                     style="width:48px; text-align:center; background:var(--background); border:1px solid var(--border); border-radius:6px; color:var(--text); font-size:0.95rem; font-weight:700; padding:4px 0;"
-                    onchange="setCartQty(${item.id}, this.value)"
-                    ${isLockedCart ? '' : `oninput="setCartQty(${item.id}, this.value)"`}>
-                <button class="qty-btn" onclick="updateCartQty(${item.id}, 1)">+</button>
-                ${lockRemove ? '' : `<button class="qty-btn" onclick="removeFromCart(${item.id})" title="Remove item" style="color:var(--danger, #EF4444); border-color:rgba(239, 68, 68, 0.35); margin-left:4px;"><i class="fa-solid fa-trash-can"></i></button>`}
+                    onchange="setCartQty(${jsIdArg}, this.value)"
+                    ${isLockedCart ? '' : `oninput="setCartQty(${jsIdArg}, this.value)"`}>
+                <button class="qty-btn" onclick="updateCartQty(${jsIdArg}, 1)">+</button>
+                ${lockRemove ? '' : `<button class="qty-btn" onclick="removeFromCart(${jsIdArg})" title="Remove item" style="color:var(--danger, #EF4444); border-color:rgba(239, 68, 68, 0.35); margin-left:4px;"><i class="fa-solid fa-trash-can"></i></button>`}
             </div>`;
     container.appendChild(el);
   });
@@ -14383,18 +14401,20 @@ async function openEditPendingOrder(posOrderId) {
     // Store original quantities and full items so edit mode can enforce rules & detect removals
     _editOrderOriginalQtys = {};
     _editOrderOriginalItems = Array.isArray(items) ? JSON.parse(JSON.stringify(items)) : [];
-    posCart = items.map(i => {
-      const itemId = i.id || i.product_id;
+    posCart = items.map((i, idx) => {
+      const rawPid = i.product_id ?? i.id;
+      const numericPid = rawPid && !isNaN(Number(rawPid)) && Number(rawPid) > 0 ? Number(rawPid) : null;
+      const cartId = numericPid || `custom:${idx}:${encodeURIComponent(String(i.name || i.product_name || "item").trim().toLowerCase())}`;
       const qty = Number(i.qty) || 1;
       const key = _getPendingOrderItemKey(i);
       if (key) _editOrderOriginalQtys[key] = (Number(_editOrderOriginalQtys[key]) || 0) + qty;
-      if (itemId) _editOrderOriginalQtys[itemId] = (Number(_editOrderOriginalQtys[itemId]) || 0) + qty;
-      const prod = (typeof cachedProducts !== "undefined" && Array.isArray(cachedProducts) && cachedProducts.find(p => p.id === itemId)) || {};
+      if (numericPid) _editOrderOriginalQtys[numericPid] = (Number(_editOrderOriginalQtys[numericPid]) || 0) + qty;
+      const prod = (numericPid && typeof cachedProducts !== "undefined" && Array.isArray(cachedProducts) && cachedProducts.find(p => Number(p.id) === numericPid)) || {};
       const isTracked = prod.track_stock !== undefined ? (prod.track_stock !== 0) : (i.track_stock !== undefined ? i.track_stock !== 0 : true);
       const stock = prod.stock !== undefined ? Number(prod.stock) : (i.stock !== undefined ? Number(i.stock) : 0);
       return {
-        id: itemId,
-        product_id: itemId,
+        id: cartId,
+        product_id: numericPid,
         name: i.name || i.product_name,
         price: Number(i.price) || 0,
         qty,
@@ -14620,19 +14640,21 @@ window.openPendingOrderCheckout = async function (posOrderId, totalAmount, clien
       _editOrderOriginalQtys = {};
       _editOrderOriginalItems = Array.isArray(items) ? JSON.parse(JSON.stringify(items)) : [];
       if (items && items.length > 0) {
-        posCart = items.map((i) => {
-          const itemId = i.id || i.product_id;
+        posCart = items.map((i, idx) => {
+          const rawPid = i.product_id ?? i.id;
+          const numericPid = rawPid && !isNaN(Number(rawPid)) && Number(rawPid) > 0 ? Number(rawPid) : null;
+          const cartId = numericPid || `custom:${idx}:${encodeURIComponent(String(i.name || i.product_name || "item").trim().toLowerCase())}`;
           const qty = Number(i.qty) || 1;
           const key = _getPendingOrderItemKey(i);
           if (key) _editOrderOriginalQtys[key] = (Number(_editOrderOriginalQtys[key]) || 0) + qty;
-          if (itemId) _editOrderOriginalQtys[itemId] = (Number(_editOrderOriginalQtys[itemId]) || 0) + qty;
-          const prod = (typeof cachedProducts !== "undefined" && Array.isArray(cachedProducts) && cachedProducts.find(p => p.id === itemId)) || {};
+          if (numericPid) _editOrderOriginalQtys[numericPid] = (Number(_editOrderOriginalQtys[numericPid]) || 0) + qty;
+          const prod = (numericPid && typeof cachedProducts !== "undefined" && Array.isArray(cachedProducts) && cachedProducts.find(p => Number(p.id) === numericPid)) || {};
           const isTracked = prod.track_stock !== undefined ? (prod.track_stock !== 0) : (i.track_stock !== undefined ? i.track_stock !== 0 : true);
           const stock = prod.stock !== undefined ? Number(prod.stock) : (i.stock !== undefined ? Number(i.stock) : 0);
           return {
-            id: itemId,
-            product_id: itemId,
-            name: i.name,
+            id: cartId,
+            product_id: numericPid,
+            name: i.name || i.product_name,
             price: i.price,
             qty: qty,
             stock,
@@ -15197,12 +15219,27 @@ document.addEventListener("DOMContentLoaded", () => {
   setTimeout(syncOfflineSales, 2500);
 });
 
-// ===== PWA & Push Notifications =====
+// ===== PWA & Push Notifications (auto-apply new Service Worker builds cleanly on idle tabs) =====
 if ("serviceWorker" in navigator) {
+  let _swRefreshing = false;
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (_swRefreshing) return;
+    const isBusy =
+      (Array.isArray(posCart) && posCart.length > 0) ||
+      Boolean(_currentEditOrder || window._pendingOrderId || window._isConfirmingPayment);
+    if (!isBusy) {
+      _swRefreshing = true;
+      window.location.reload();
+    } else if (typeof showToast === "function") {
+      showToast("New update ready — it will apply once you finish this order.", "info");
+    }
+  });
   window.addEventListener("load", () => {
     navigator.serviceWorker
-      .register("/sw.js")
+      .register("/sw.js", { updateViaCache: "none" })
       .then((reg) => {
+        reg.update().catch(() => {});
+        setInterval(() => { if (!document.hidden) reg.update().catch(() => {}); }, 5 * 60 * 1000);
         subscribeToPush(reg);
       })
       .catch((err) => {

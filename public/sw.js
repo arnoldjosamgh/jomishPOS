@@ -3,7 +3,7 @@
 // Handles: Offline caching + Push Notifications
 // ============================================================
 
-const CACHE_NAME = 'jomish-v13';
+const CACHE_NAME = 'jomish-v14';
 const STATIC_ASSETS = [
     '/login.html',
     '/index.html',
@@ -55,9 +55,9 @@ self.addEventListener('fetch', (event) => {
     if (url.pathname.startsWith('/api/') || url.origin !== self.location.origin) return;
 
     event.respondWith(
-        fetch(event.request)
+        fetch(event.request, { cache: 'no-store' })
             .then((response) => {
-                // Cache successful responses for static assets
+                // Cache successful responses for static assets (offline fallback only)
                 if (response && response.status === 200) {
                     const cloned = response.clone();
                     caches.open(CACHE_NAME).then((cache) => cache.put(event.request, cloned));

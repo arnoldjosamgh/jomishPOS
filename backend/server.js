@@ -386,8 +386,18 @@ app.get("/googlef539f58ae5281262.html", (req, res) => {
   res.send("google-site-verification: googlef539f58ae5281262.html");
 });
 
-// Serve Frontend
-app.use(express.static(path.join(APP_BASE_DIR, "public")));
+// Serve Frontend (disable HTTP caching for HTML, SW, JS & CSS so updates take effect immediately on all devices)
+app.use(
+  express.static(path.join(APP_BASE_DIR, "public"), {
+    setHeaders: (res, filePath) => {
+      if (/\.(html|js|css)$/i.test(filePath) || filePath.endsWith("sw.js")) {
+        res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+        res.setHeader("Pragma", "no-cache");
+        res.setHeader("Expires", "0");
+      }
+    },
+  })
+);
 
 // Multi-Tenant Context Middleware
 app.use((req, res, next) => {
@@ -4606,7 +4616,8 @@ app.put("/api/pos_orders/:id/items", authenticateToken, async (req, res) => {
         const newQtyByCustomName = {};
         newTotal = 0;
         for (const item of items) {
-          const pid = item.product_id || item.id;
+          const rawPid = item.product_id ?? item.id;
+          const pid = rawPid && !isNaN(Number(rawPid)) && Number(rawPid) > 0 ? Number(rawPid) : null;
           const qty = parseInt(item.qty) || 1;
           const price = parseFloat(item.price) || 0;
           newTotal += (qty * price);
@@ -4704,7 +4715,8 @@ app.put("/api/pos_orders/:id/items", authenticateToken, async (req, res) => {
         // Atomic replace of order_items
         await q("DELETE FROM order_items WHERE pos_order_id = ?", [posOrderId]);
         for (const item of items) {
-          const pid = item.product_id || item.id;
+          const rawPid = item.product_id ?? item.id;
+          const pid = rawPid && !isNaN(Number(rawPid)) && Number(rawPid) > 0 ? Number(rawPid) : null;
           const pname = item.product_name || item.name;
           const qty = parseInt(item.qty) || 1;
           const price = parseFloat(item.price) || 0;
