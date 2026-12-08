@@ -809,31 +809,58 @@ document.addEventListener("DOMContentLoaded", () => {
   }
   window.updateAppOnlineStatus = updateAppOnlineStatus;
 
-  // Active server verification — uses lightweight ?ping=1 (no DB query) and pauses when hidden
+  // Active server verification — uses lightweight ?ping=1 (no DB query), auto-recovers fast if offline banner is visible
+  let _offlineRecheckTimer = null;
+  function _scheduleOfflineRecheck() {
+    clearTimeout(_offlineRecheckTimer);
+    _offlineRecheckTimer = setTimeout(() => {
+      const b = document.getElementById("app-offline-banner");
+      if (b && b.style.display !== "none") {
+        verifyServerConnectivity();
+      }
+    }, 10000);
+  }
+
   async function verifyServerConnectivity() {
-    if (document.hidden && navigator.onLine) return;
+    const bannerEl = document.getElementById("app-offline-banner");
+    const wasBannerVisible = Boolean(bannerEl && bannerEl.style.display !== "none");
+    if (document.hidden && navigator.onLine && !wasBannerVisible) return;
     try {
-      const res = await fetch(`${API_URL}/system/status?ping=1`, { cache: "no-store" });
+      const controller = new AbortController();
+      const tId = setTimeout(() => controller.abort(), 6000);
+      const res = await fetch(`${API_URL}/system/status?ping=1`, { cache: "no-store", signal: controller.signal });
+      clearTimeout(tId);
       if (res.ok) {
-        const banner = document.getElementById("app-offline-banner");
-        if (banner) banner.style.display = "none";
+        if (bannerEl) bannerEl.style.display = "none";
+        if (wasBannerVisible) {
+          const pendView = document.getElementById("pos-pending-view");
+          if (pendView && !pendView.classList.contains("hidden") && typeof loadPendingCOD === "function") {
+            loadPendingCOD(true);
+          }
+        }
         if (typeof syncQueuedMutations === "function") syncQueuedMutations();
         if (typeof syncOfflineSales === "function") syncOfflineSales();
+        return true;
       }
     } catch (_) {
       // Server truly unreachable
     }
+    if (wasBannerVisible) _scheduleOfflineRecheck();
+    return false;
   }
   window.verifyServerConnectivity = verifyServerConnectivity;
+  window._scheduleOfflineRecheck = _scheduleOfflineRecheck;
 
   window.addEventListener("online", () => {
     verifyServerConnectivity();
   });
   window.addEventListener("offline", () => {
     // Double check with real HTTP ping before marking offline to avoid OS false alarms
-    fetch(`${API_URL}/system/status?ping=1`, { cache: "no-store" })
-      .then(r => { if (!r.ok) updateAppOnlineStatus(true); else updateAppOnlineStatus(false); })
-      .catch(() => updateAppOnlineStatus(true));
+    const controller = new AbortController();
+    const tId = setTimeout(() => controller.abort(), 5000);
+    fetch(`${API_URL}/system/status?ping=1`, { cache: "no-store", signal: controller.signal })
+      .then(r => { clearTimeout(tId); if (!r.ok) { updateAppOnlineStatus(true); _scheduleOfflineRecheck(); } else updateAppOnlineStatus(false); })
+      .catch(() => { clearTimeout(tId); updateAppOnlineStatus(true); _scheduleOfflineRecheck(); });
   });
   updateAppOnlineStatus();
   setInterval(verifyServerConnectivity, 120000);
@@ -2149,7 +2176,8 @@ function initSockets() {
           if (!ids.length && data.transaction_id) removePendingOrderFromUI(null, data.transaction_id);
         }
       }
-      if (posActive && typeof loadPendingCOD === "function") loadPendingCOD(true);
+      if (posActive && typeof _schedulePendingCodReload === "function") _schedulePendingCodReload();
+      else if (posActive && typeof loadPendingCOD === "function") loadPendingCOD(true);
       const invView = document.getElementById("sme-view-invoices");
       if (smeActive && invView && invView.style.display !== "none" && typeof loadCustomerInvoices === "function") {
         loadCustomerInvoices();
@@ -2190,7 +2218,8 @@ function initSockets() {
       const smeActive = smeEl && !smeEl.classList.contains("hidden") && smeEl.style.display !== "none" && smeEl.classList.contains("active");
       const dashActive = document.getElementById("dashboard")?.classList.contains("active");
       if (document.getElementById("deliveries")?.classList.contains("active") && typeof loadDeliveries === "function") loadDeliveries();
-      if (posActive && typeof loadPendingCOD === "function") loadPendingCOD(true);
+      if (posActive && typeof _schedulePendingCodReload === "function") _schedulePendingCodReload();
+      else if (posActive && typeof loadPendingCOD === "function") loadPendingCOD(true);
       const invView = document.getElementById("sme-view-invoices");
       if (smeActive && invView && invView.style.display !== "none" && typeof loadCustomerInvoices === "function") loadCustomerInvoices();
       if (smeActive && document.getElementById("sme-view-transactions")?.style.display !== "none") {
@@ -2270,8 +2299,13 @@ function initSockets() {
       window.OfflineDB.bustCache("/pos_orders").catch(() => {});
       window.OfflineDB.bustCache("/transactions").catch(() => {});
     }
-    if (typeof loadPendingCOD === "function") loadPendingCOD(true);
-    if (typeof loadCustomerInvoices === "function") loadCustomerInvoices();
+    if (typeof _schedulePendingCodReload === "function") _schedulePendingCodReload();
+    else if (typeof loadPendingCOD === "function") loadPendingCOD(true);
+    const smeEl = document.getElementById("sme-business");
+    const invView = document.getElementById("sme-view-invoices");
+    if (smeEl && smeEl.classList.contains("active") && invView && invView.style.display !== "none" && typeof loadCustomerInvoices === "function") {
+      loadCustomerInvoices();
+    }
   });
 
   // Real-time message notification
@@ -2839,6 +2873,26 @@ function enforceRBAC() {
 }
 
 
+async function _fetchWithTimeout(url, options, timeoutMs = 15000) {
+  const controller = new AbortController();
+  const timerId = setTimeout(() => controller.abort(), timeoutMs);
+  const reqOpts = { ...options, signal: controller.signal };
+  try {
+    return await fetch(url, reqOpts);
+  } finally {
+    clearTimeout(timerId);
+  }
+}
+
+async function _isServerPingReachable() {
+  try {
+    const res = await _fetchWithTimeout(`${API_URL}/system/status?ping=1`, { cache: "no-store" }, 4500);
+    return Boolean(res && res.ok);
+  } catch (_) {
+    return false;
+  }
+}
+
 async function fetchAuth(url, options = {}) {
   const token = localStorage.getItem("jomish_token");
   if (!options.headers) options.headers = {};
@@ -2890,8 +2944,32 @@ async function fetchAuth(url, options = {}) {
   }
 
   // ALWAYS ATTEMPT NETWORK FETCH FIRST (Never block based on unreliable OS navigator.onLine)
+  // For GETs, auto-retry up to 2 times on transient network drops / 502-504 / 429 before reporting offline
+  const maxAttempts = method === "GET" ? 3 : 1;
   try {
-    const res = await fetch(url, options);
+    let res = null;
+    let lastErr = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        res = await _fetchWithTimeout(url, options, 15000);
+        if (attempt < maxAttempts - 1 && [429, 502, 503, 504].includes(res.status)) {
+          const waitMs = (attempt === 0 ? 350 : 900) + Math.floor(Math.random() * 250);
+          await new Promise((r) => setTimeout(r, waitMs));
+          continue;
+        }
+        lastErr = null;
+        break;
+      } catch (fetchErr) {
+        lastErr = fetchErr;
+        if (attempt < maxAttempts - 1) {
+          const waitMs = (attempt === 0 ? 350 : 900) + Math.floor(Math.random() * 250);
+          await new Promise((r) => setTimeout(r, waitMs));
+          continue;
+        }
+        throw fetchErr;
+      }
+    }
+    if (!res && lastErr) throw lastErr;
 
     // If server responded, we are online: auto-heal offline banner
     const banner = document.getElementById("app-offline-banner");
@@ -2969,9 +3047,15 @@ async function fetchAuth(url, options = {}) {
   } catch (e) {
     console.error("[Offline/Network Error]", e.message, url);
 
-    // Update banner to reflect actual offline state
-    if (typeof window.updateAppOnlineStatus === "function") {
+    // Only show Offline Mode — Server unreachable when server ping genuinely fails (avoids false alarms on one dropped request)
+    const serverReachable = await _isServerPingReachable();
+    if (serverReachable) {
+      if (typeof window.updateAppOnlineStatus === "function") {
+        window.updateAppOnlineStatus(false);
+      }
+    } else if (typeof window.updateAppOnlineStatus === "function") {
       window.updateAppOnlineStatus(true);
+      if (typeof window._scheduleOfflineRecheck === "function") window._scheduleOfflineRecheck();
     }
 
     // Fallback for fetch failure: serve from cache if GET
@@ -13890,45 +13974,93 @@ function _renderPendingOrders(deliveries, currentQuery = "") {
   });
 }
 
+let _pendingCodInFlightPromise = null;
+let _pendingCodQueuedAfter = false;
+let _pendingCodSocketTimer = null;
+
+function _schedulePendingCodReload() {
+  clearTimeout(_pendingCodSocketTimer);
+  _pendingCodSocketTimer = setTimeout(() => {
+    if (typeof window.loadPendingCOD === "function") {
+      window.loadPendingCOD(true);
+    }
+  }, 250);
+}
+window._schedulePendingCodReload = _schedulePendingCodReload;
+
 window.loadPendingCOD = async function (force = true) {
+  if (_pendingCodInFlightPromise) {
+    _pendingCodQueuedAfter = true;
+    return _pendingCodInFlightPromise;
+  }
+
   const listContainer = document.getElementById("cod-list-container");
   if (listContainer && (!listContainer.children.length || listContainer.innerText.includes("Loading"))) {
     listContainer.innerHTML =
       '<p style="text-align:center;color:var(--text-muted);padding:30px;"><i class="fa-solid fa-spinner fa-spin"></i> Loading pending orders...</p>';
   }
-  try {
-    // Always force fresh fetch from server with cache-busting timestamp to avoid any stale/phantom orders
-    const fetchUrl = `${API_URL}/deliveries/pending-cod?force_refresh=1&_t=${Date.now()}`;
-    const res = await fetchAuth(fetchUrl);
-    if (res.ok) {
-      const deliveries = await res.json();
-      const badge = document.getElementById("cod-badge-count");
 
-      if (badge) {
-        if (deliveries.length > 0) {
-          badge.style.display = "inline-block";
-          badge.textContent = deliveries.length;
-        } else {
-          badge.style.display = "none";
+  _pendingCodInFlightPromise = (async () => {
+    try {
+      // Always force fresh fetch from server with cache-busting timestamp to avoid any stale/phantom orders
+      const fetchUrl = `${API_URL}/deliveries/pending-cod?force_refresh=1&_t=${Date.now()}`;
+      const res = await fetchAuth(fetchUrl);
+      if (res.ok) {
+        const deliveries = await res.json();
+        const badge = document.getElementById("cod-badge-count");
+
+        if (badge) {
+          if (deliveries.length > 0) {
+            badge.style.display = "inline-block";
+            badge.textContent = deliveries.length;
+          } else {
+            badge.style.display = "none";
+          }
+        }
+
+        _allPendingOrders = deliveries;
+        const searchVal = document.getElementById("pending-orders-search")?.value || "";
+        const toShow = _filterPendingOrdersList(_allPendingOrders, searchVal);
+        _renderPendingOrders(toShow, searchVal);
+      } else {
+        const err = await res.json().catch(() => ({}));
+        if (listContainer) {
+          listContainer.innerHTML = `<div style="text-align:center;color:var(--danger);padding:20px;">
+            <p style="margin-bottom:10px;"><i class="fa-solid fa-triangle-exclamation"></i> Error loading pending orders: ${err.error || res.statusText || 'Server error'}</p>
+            <button type="button" class="secondary-btn" onclick="loadPendingCOD(true)" style="padding:7px 16px;"><i class="fa-solid fa-rotate-right"></i> Retry</button>
+          </div>`;
         }
       }
-
-      _allPendingOrders = deliveries;
-      const searchVal = document.getElementById("pending-orders-search")?.value || "";
-      const toShow = _filterPendingOrdersList(_allPendingOrders, searchVal);
-      _renderPendingOrders(toShow, searchVal);
-    } else {
-      const err = await res.json().catch(() => ({}));
+    } catch (e) {
+      console.error("Failed to load pending COD:", e);
       if (listContainer) {
-        listContainer.innerHTML = `<p style="text-align:center;color:var(--danger);padding:20px;"><i class="fa-solid fa-triangle-exclamation"></i> Error loading pending orders: ${err.error || res.statusText || 'Server error'}</p>`;
+        if (Array.isArray(_allPendingOrders) && _allPendingOrders.length > 0) {
+          const existingWarn = document.getElementById("pending-cod-retry-banner");
+          if (!existingWarn) {
+            const warn = document.createElement("div");
+            warn.id = "pending-cod-retry-banner";
+            warn.style.cssText = "background:rgba(245,158,11,0.14);border:1px solid rgba(245,158,11,0.4);color:var(--text);padding:10px 14px;border-radius:8px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:0.85rem;";
+            warn.innerHTML = `<span><i class="fa-solid fa-triangle-exclamation" style="color:#f59e0b;"></i> Could not refresh pending orders cleanly — showing last loaded list.</span>
+              <button type="button" class="secondary-btn" onclick="loadPendingCOD(true)" style="padding:5px 12px;font-size:0.8rem;"><i class="fa-solid fa-rotate-right"></i> Retry</button>`;
+            listContainer.prepend(warn);
+          }
+        } else {
+          listContainer.innerHTML = `<div style="text-align:center;color:var(--danger);padding:20px;">
+            <p style="margin-bottom:10px;"><i class="fa-solid fa-triangle-exclamation"></i> Could not connect to server to load pending orders.</p>
+            <button type="button" class="secondary-btn" onclick="loadPendingCOD(true)" style="padding:7px 16px;"><i class="fa-solid fa-rotate-right"></i> Retry</button>
+          </div>`;
+        }
+      }
+    } finally {
+      _pendingCodInFlightPromise = null;
+      if (_pendingCodQueuedAfter) {
+        _pendingCodQueuedAfter = false;
+        setTimeout(() => window.loadPendingCOD(true), 150);
       }
     }
-  } catch (e) {
-    console.error("Failed to load pending COD:", e);
-    if (listContainer) {
-      listContainer.innerHTML = '<p style="text-align:center;color:var(--danger);padding:20px;"><i class="fa-solid fa-triangle-exclamation"></i> Could not connect to server to load pending orders.</p>';
-    }
-  }
+  })();
+
+  return _pendingCodInFlightPromise;
 };
 
 // Cancel / Void an unpaid pending order directly (reverts stock; never touches F8/paid orders)

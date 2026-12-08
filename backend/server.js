@@ -182,6 +182,9 @@ function emitAndBust(targetSchemaOrModule, ...args) {
 
   emitToTenant(targetSchema, "db_updated", { module });
   bustCache(targetSchema, ...cacheKeys);
+  if (["transactions", "pos", "deliveries"].includes(module) && typeof bustPendingCodCache === "function") {
+    bustPendingCodCache(targetSchema);
+  }
 }
 
 // ── Credit Schema & Normalization Helpers ───────────────────────────────────
@@ -358,12 +361,12 @@ const RATE_LIMIT_EXCLUDED = [
   "/api/system/status",
 ];
 app.use("/api/", (req, res, next) => {
-  // Skip read-only and heartbeat endpoints
-  if (RATE_LIMIT_EXCLUDED.some(p => req.path.startsWith(p.replace("/api", "")))) {
+  // Skip read-only GETs and heartbeat endpoints so multiple devices on one shop Wi-Fi never hit 429
+  if (req.method === "GET" || RATE_LIMIT_EXCLUDED.some(p => req.path.startsWith(p.replace("/api", "")))) {
     return next();
   }
   const ip = req.ip || req.headers["x-forwarded-for"]?.split(",")[0].trim() || req.socket?.remoteAddress || "unknown";
-  if (rateLimit("api_" + ip, 1200, 60 * 1000)) {
+  if (rateLimit("api_" + ip, 2400, 60 * 1000)) {
     return res
       .status(429)
       .json({ error: "Too many requests. Please wait a moment." });
@@ -7446,6 +7449,15 @@ app.delete("/api/notices/:id", authenticateToken, (req, res) => {
 });
 
 // ---- Deliveries API ----
+// In-memory short coalescing cache for /api/deliveries/pending-cod (prevents 5-device broadcast storms)
+const _pendingCodCache = new Map(); // cacheKey -> { data, ts, inFlight }
+function bustPendingCodCache(schema) {
+  const prefix = `${schema || getSchema()}:`;
+  for (const key of _pendingCodCache.keys()) {
+    if (key.startsWith(prefix)) _pendingCodCache.delete(key);
+  }
+}
+
 app.get("/api/deliveries/pending-cod", authenticateToken, async (req, res) => {
   const currentSchema = req.tenantSchema || (await resolveTenantSchema(req.user, req)) || getSchema();
   if (currentSchema === "public" && req.user && req.user.role !== "TECH") {
@@ -7457,6 +7469,16 @@ app.get("/api/deliveries/pending-cod", authenticateToken, async (req, res) => {
     const userRole = (req.user && req.user.role ? req.user.role : "").toUpperCase();
     const rawName = req.user && req.user.name ? req.user.name : "";
     const userFirstName = rawName.trim().split(/\s+/)[0] || "";
+    const cacheKey = `${currentSchema}:${userRole === "WAITER" ? `W_${req.user.id}` : "ALL"}`;
+    const cachedEntry = _pendingCodCache.get(cacheKey);
+    if (cachedEntry && cachedEntry.data && Date.now() - cachedEntry.ts < 1500) {
+      return res.json(cachedEntry.data);
+    }
+    if (cachedEntry && cachedEntry.inFlight) {
+      return cachedEntry.inFlight
+        .then((rows) => res.json(rows))
+        .catch((err) => res.status(500).json({ error: err.message }));
+    }
 
     // Only show pending orders from the last 30 days — anything older is a stale/orphaned record
     const cutoff30Days = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
@@ -7486,10 +7508,10 @@ app.get("/api/deliveries/pending-cod", authenticateToken, async (req, res) => {
           LEFT JOIN employees ec ON p.cashier_id = ec.id
           WHERE p.payment_method IN ('COD', 'INVOICE')
             AND COALESCE(t.payment_status, 'PENDING') IN ('PENDING', 'UNPAID')
-            AND COALESCE(t.transaction_date, p.order_date) >= ?
+            AND (p.order_date >= ? OR t.transaction_date >= ?)
             AND EXISTS (SELECT 1 FROM order_items oi_chk WHERE oi_chk.pos_order_id = p.id)
     `;
-    const params = [cutoff30Days];
+    const params = [cutoff30Days, cutoff30Days];
 
     // Waiters only see orders they personally created or served; Cashiers and Admins see all orders
     if (userRole === "WAITER") {
@@ -7505,40 +7527,53 @@ app.get("/api/deliveries/pending-cod", authenticateToken, async (req, res) => {
       params.push(req.user.id, req.user.id, userFirstName, userFirstName, userFirstName, namePattern);
     }
 
-    sql += ` ORDER BY p.id DESC`;
+    sql += ` ORDER BY p.id DESC LIMIT 100`;
 
-    db.all(sql, params, (err, rows) => {
-      if (err) return res.status(500).json({ error: err.message });
-      if (!rows || rows.length === 0) return res.json([]);
-      const orderIds = rows.map((r) => parseInt(r.pos_order_id, 10)).filter((id) => !isNaN(id) && id > 0);
-      if (!orderIds.length) {
-        rows.forEach(r => r.items = []);
-        return res.json(rows);
-      }
-      const placeholders = orderIds.map(() => "?").join(",");
-      db.all(
-        `SELECT oi.pos_order_id, oi.product_id as id, oi.product_name as name, oi.qty, oi.price, oi.total
-         FROM order_items oi WHERE oi.pos_order_id IN (${placeholders})`,
-        orderIds,
-        (itemErr, items) => {
-          if (itemErr) {
-            console.error("[pending-cod] Error querying order_items:", itemErr.message);
-          }
-          const itemMap = {};
-          if (items && Array.isArray(items)) {
-            items.forEach((it) => {
-              const pId = Number(it.pos_order_id);
-              if (!itemMap[pId]) itemMap[pId] = [];
-              itemMap[pId].push(it);
-            });
-          }
-          rows.forEach((r) => {
-            r.items = itemMap[Number(r.pos_order_id)] || [];
-          });
-          res.json(rows);
+    const inFlight = new Promise((resolve, reject) => {
+      db.all(sql, params, (err, rows) => {
+        if (err) return reject(err);
+        if (!rows || rows.length === 0) return resolve([]);
+        const orderIds = rows.map((r) => parseInt(r.pos_order_id, 10)).filter((id) => !isNaN(id) && id > 0);
+        if (!orderIds.length) {
+          rows.forEach(r => r.items = []);
+          return resolve(rows);
         }
-      );
+        const placeholders = orderIds.map(() => "?").join(",");
+        db.all(
+          `SELECT oi.pos_order_id, oi.product_id as id, oi.product_name as name, oi.qty, oi.price, oi.total
+           FROM order_items oi WHERE oi.pos_order_id IN (${placeholders})`,
+          orderIds,
+          (itemErr, items) => {
+            if (itemErr) {
+              console.error("[pending-cod] Error querying order_items:", itemErr.message);
+            }
+            const itemMap = {};
+            if (items && Array.isArray(items)) {
+              items.forEach((it) => {
+                const pId = Number(it.pos_order_id);
+                if (!itemMap[pId]) itemMap[pId] = [];
+                itemMap[pId].push(it);
+              });
+            }
+            rows.forEach((r) => {
+              r.items = itemMap[Number(r.pos_order_id)] || [];
+            });
+            resolve(rows);
+          }
+        );
+      });
     });
+
+    _pendingCodCache.set(cacheKey, { data: null, ts: 0, inFlight });
+    inFlight
+      .then((rows) => {
+        _pendingCodCache.set(cacheKey, { data: rows, ts: Date.now(), inFlight: null });
+        res.json(rows);
+      })
+      .catch((err) => {
+        _pendingCodCache.delete(cacheKey);
+        res.status(500).json({ error: err.message });
+      });
   });
 });
 
@@ -8193,6 +8228,10 @@ io.on("connection", (socket) => {
     }
   });
 });
+
+// Prevent Node's 5s default keepAliveTimeout from racing Render/proxy reused sockets across concurrent clients
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
 
 server
   .listen(PORT, "0.0.0.0", () => {

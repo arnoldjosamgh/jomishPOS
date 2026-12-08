@@ -98,7 +98,7 @@ const CURRENT_VERSION = 153;
 if (config.dbType === 'postgres') {
     const poolConfig = {
         ...(typeof config.postgres === 'object' ? config.postgres : {}),
-        max: parseInt(process.env.PGPOOL_MAX || '6', 10),
+        max: parseInt(process.env.PGPOOL_MAX || '8', 10),
         connectionTimeoutMillis: 25000, // Allow queued burst queries without premature connect timeout over WAN
         idleTimeoutMillis: 15000, // close idle connections after 15s so dead sockets are dropped
         statement_timeout: 20000, // 20s statement timeout to prevent hung queries from freezing connection
