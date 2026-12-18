@@ -723,22 +723,33 @@ window.onunhandledrejection = function(e) {
     // ───── Online/Offline banner with active server validation ─────
     async function updateOnlineStatus() {
         const banner = document.getElementById('offline-banner');
+        if (document.hidden) return;
         if (navigator.onLine) {
             banner.style.display = 'none';
             return;
         }
-        // Verify with real server ping before claiming offline to prevent false alarms
-        try {
-            const res = await fetch('/api/system/status', { cache: 'no-store' });
-            banner.style.display = res.ok ? 'none' : 'block';
-        } catch (_) {
-            banner.style.display = 'block';
+        // Verify with 2 lightweight ?ping=1 attempts before claiming offline (prevents mobile wakeup false alarms)
+        for (let i = 0; i < 2; i++) {
+            try {
+                const controller = new AbortController();
+                const tId = setTimeout(() => controller.abort(), 7000);
+                const res = await fetch(`${BASE}/api/system/status?ping=1`, { cache: 'no-store', signal: controller.signal });
+                clearTimeout(tId);
+                if (res.ok) {
+                    banner.style.display = 'none';
+                    return;
+                }
+            } catch (_) {}
+            if (i === 0) await new Promise(r => setTimeout(r, 450));
         }
+        banner.style.display = 'block';
     }
     window.addEventListener('online', updateOnlineStatus);
     window.addEventListener('offline', updateOnlineStatus);
+    window.addEventListener('focus', updateOnlineStatus);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) updateOnlineStatus(); });
     updateOnlineStatus();
-    setInterval(updateOnlineStatus, 45000);
+    setInterval(updateOnlineStatus, 60000);
 
     // ───── Reset URL params ─────
     const params = new URLSearchParams(window.location.search);
