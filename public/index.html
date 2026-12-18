@@ -181,6 +181,10 @@
             <span id="pos-topbar-company" style="font-size:0.8rem; color:var(--text-muted); border-left:1px solid var(--border); padding-left:12px;"></span>
         </div>
         <div style="display:flex; align-items:center; gap:12px;">
+            <span id="pos-conn-pill" onclick="if(typeof verifyServerConnectivity==='function')verifyServerConnectivity()" title="Server connection status — tap to check" style="display:inline-flex; align-items:center; gap:5px; padding:3px 9px; border-radius:999px; font-size:0.74rem; font-weight:700; cursor:pointer; background:rgba(16,185,129,0.14); color:#10b981; border:1px solid rgba(16,185,129,0.3); white-space:nowrap;">
+                <span id="pos-conn-dot" style="width:7px; height:7px; border-radius:50%; background:#10b981; display:inline-block;"></span>
+                <span id="pos-conn-text">Online</span>
+            </span>
             <span id="pos-topbar-user" style="font-size:0.8rem; color:var(--text-muted);"><i class="fa-solid fa-user"></i> <span id="pos-topbar-username"></span></span>
             <span id="live-clock" style="font-size:0.85rem; color:var(--primary); font-weight:bold; font-family:'Courier New',monospace;">00:00:00</span>
             <button onclick="toggleTheme()" style="background:none;border:none;cursor:pointer;color:var(--text-muted);font-size:1rem;" title="Toggle Theme"><i class="fa-solid fa-circle-half-stroke"></i></button>
@@ -193,6 +197,10 @@
             <span></span><span></span><span></span>
         </button>
         <span class="mobile-app-title">Jomish Suite</span>
+        <span id="mobile-conn-pill" onclick="if(typeof verifyServerConnectivity==='function')verifyServerConnectivity()" style="display:inline-flex; align-items:center; gap:4px; padding:2px 8px; border-radius:999px; font-size:0.7rem; font-weight:700; background:rgba(16,185,129,0.14); color:#10b981; margin-left:auto; margin-right:8px;">
+            <span id="mobile-conn-dot" style="width:6px; height:6px; border-radius:50%; background:#10b981; display:inline-block;"></span>
+            <span id="mobile-conn-text">Online</span>
+        </span>
         <button class="mobile-theme-btn" onclick="toggleTheme()" aria-label="Toggle Theme">
             <i class="fa-solid fa-circle-half-stroke"></i>
         </button>
@@ -1789,6 +1797,6 @@
     </div>
     <script src="offline-db.js?v=4"></script>
     <script src="liquid-glass.js?v=3"></script>
-    <script src="app.js?v=66"></script>
+    <script src="app.js?v=67"></script>
 </body>
 </html>

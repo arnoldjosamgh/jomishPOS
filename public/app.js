@@ -791,25 +791,54 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }, { passive: true });
 
-  // Offline mode support & active connectivity health checker (strict sequence guard prevents async race showing stale banner)
+  // Always-accurate connectivity state machine + continuous adaptive monitor
   let _onlineStatusSeq = 0;
   let _offlineRecheckTimer = null;
+  let _offlineVerifyPromise = null;
+  window._lastServerAckAt = Date.now();
+  window._isServerOnline = true;
+
+  function _updateConnPills(isOnline, pendingCount = 0) {
+    const pairs = [
+      { pill: "pos-conn-pill", dot: "pos-conn-dot", text: "pos-conn-text", onlineLabel: "Online", offlineLabel: pendingCount > 0 ? `Offline (${pendingCount})` : "Offline" },
+      { pill: "mobile-conn-pill", dot: "mobile-conn-dot", text: "mobile-conn-text", onlineLabel: "Online", offlineLabel: "Offline" },
+    ];
+    for (const cfg of pairs) {
+      const pill = document.getElementById(cfg.pill);
+      const dot = document.getElementById(cfg.dot);
+      const text = document.getElementById(cfg.text);
+      if (!pill || !dot || !text) continue;
+      if (isOnline) {
+        pill.style.background = "rgba(16,185,129,0.14)";
+        pill.style.color = "#10b981";
+        pill.style.borderColor = "rgba(16,185,129,0.3)";
+        dot.style.background = "#10b981";
+        text.textContent = cfg.onlineLabel;
+      } else {
+        pill.style.background = "rgba(239,68,68,0.16)";
+        pill.style.color = "#ef4444";
+        pill.style.borderColor = "rgba(239,68,68,0.35)";
+        dot.style.background = "#ef4444";
+        text.textContent = cfg.offlineLabel;
+      }
+    }
+  }
 
   function _hideOfflineBanner() {
     _onlineStatusSeq++;
+    window._isServerOnline = true;
+    window._lastServerAckAt = Date.now();
     clearTimeout(_offlineRecheckTimer);
     const banner = document.getElementById("app-offline-banner");
     if (banner) banner.style.display = "none";
+    _updateConnPills(true, 0);
   }
 
-  function _scheduleOfflineRecheck() {
+  function _scheduleOfflineRecheck(delayMs = 5000) {
     clearTimeout(_offlineRecheckTimer);
     _offlineRecheckTimer = setTimeout(() => {
-      const b = document.getElementById("app-offline-banner");
-      if (b && b.style.display !== "none") {
-        verifyServerConnectivity();
-      }
-    }, 6000);
+      verifyServerConnectivity(true);
+    }, delayMs);
   }
 
   function updateAppOnlineStatus(forceOffline) {
@@ -827,12 +856,14 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
 
-    // Never trust navigator.onLine alone on mobile — verify with the server before showing Offline Mode
+    // Never trust navigator.onLine alone — always verify directly with the server
     if (forceOffline !== true) {
       if (!navigator.onLine) {
-        verifyServerConnectivity();
-      } else {
+        verifyServerConnectivity(true);
+      } else if (window._isServerOnline !== false) {
         _hideOfflineBanner();
+      } else {
+        verifyServerConnectivity(true);
       }
       return;
     }
@@ -840,14 +871,16 @@ document.addEventListener("DOMContentLoaded", () => {
     // Ignore false offline triggers while phone/tab is backgrounded
     if (document.hidden) return;
 
+    window._isServerOnline = false;
     const seq = ++_onlineStatusSeq;
     const renderOfflineBanner = (count) => {
       if (seq !== _onlineStatusSeq) return; // A newer online confirmation won the race
+      _updateConnPills(false, count);
       banner.style.display = "block";
       banner.innerHTML = count > 0
-        ? `<i class="fa-solid fa-triangle-exclamation"></i> Offline Mode — ${count} actions pending sync <button type="button" onclick="verifyServerConnectivity()" style="margin-left:8px;background:rgba(0,0,0,0.22);border:1px solid rgba(255,255,255,0.4);color:#fff;padding:2px 8px;border-radius:6px;cursor:pointer;font-size:0.75rem;font-weight:700;">Retry</button>`
-        : `<i class="fa-solid fa-triangle-exclamation"></i> Offline Mode — Server unreachable <button type="button" onclick="verifyServerConnectivity()" style="margin-left:8px;background:rgba(0,0,0,0.22);border:1px solid rgba(255,255,255,0.4);color:#fff;padding:2px 8px;border-radius:6px;cursor:pointer;font-size:0.75rem;font-weight:700;">Retry</button>`;
-      _scheduleOfflineRecheck();
+        ? `<i class="fa-solid fa-triangle-exclamation"></i> Offline Mode — ${count} actions pending sync <button type="button" onclick="verifyServerConnectivity(true)" style="margin-left:8px;background:rgba(0,0,0,0.22);border:1px solid rgba(255,255,255,0.4);color:#fff;padding:2px 8px;border-radius:6px;cursor:pointer;font-size:0.75rem;font-weight:700;">Retry</button>`
+        : `<i class="fa-solid fa-triangle-exclamation"></i> Offline Mode — Server unreachable <button type="button" onclick="verifyServerConnectivity(true)" style="margin-left:8px;background:rgba(0,0,0,0.22);border:1px solid rgba(255,255,255,0.4);color:#fff;padding:2px 8px;border-radius:6px;cursor:pointer;font-size:0.75rem;font-weight:700;">Retry</button>`;
+      _scheduleOfflineRecheck(5000);
     };
 
     if (window.OfflineDB) {
@@ -860,62 +893,76 @@ document.addEventListener("DOMContentLoaded", () => {
   }
   window.updateAppOnlineStatus = updateAppOnlineStatus;
 
-  async function verifyServerConnectivity() {
+  async function verifyServerConnectivity(forcePing = false) {
     const bannerEl = document.getElementById("app-offline-banner");
-    const wasBannerVisible = Boolean(bannerEl && bannerEl.style.display !== "none");
-    if (document.hidden && navigator.onLine && !wasBannerVisible) return true;
-    try {
-      const ok = typeof _isServerPingReachable === "function" ? await _isServerPingReachable() : false;
-      if (ok) {
-        _hideOfflineBanner();
-        if (wasBannerVisible) {
-          const pendView = document.getElementById("pos-pending-view");
-          if (pendView && !pendView.classList.contains("hidden") && typeof loadPendingCOD === "function") {
-            loadPendingCOD(true);
-          }
-        }
-        if (typeof syncQueuedMutations === "function") syncQueuedMutations();
-        if (typeof syncOfflineSales === "function") syncOfflineSales();
-        return true;
-      }
-    } catch (_) {}
-    if (wasBannerVisible || !navigator.onLine) {
-      updateAppOnlineStatus(true);
+    const wasOffline = window._isServerOnline === false || Boolean(bannerEl && bannerEl.style.display !== "none");
+    if (document.hidden && !wasOffline) return window._isServerOnline !== false;
+
+    // If online and we heard from the server within the last 25s, skip unnecessary HTTP ping
+    if (!forcePing && !wasOffline && Date.now() - (window._lastServerAckAt || 0) < 25000) {
+      _updateConnPills(true, 0);
+      return true;
     }
-    return false;
+
+    if (_offlineVerifyPromise) return _offlineVerifyPromise;
+
+    _offlineVerifyPromise = (async () => {
+      try {
+        const ok = typeof _isServerPingReachable === "function" ? await _isServerPingReachable(wasOffline ? 1 : 2) : false;
+        if (ok) {
+          _hideOfflineBanner();
+          if (wasOffline) {
+            const pendView = document.getElementById("pos-pending-view");
+            if (pendView && !pendView.classList.contains("hidden") && typeof loadPendingCOD === "function") {
+              loadPendingCOD(true);
+            }
+          }
+          if (typeof syncQueuedMutations === "function") syncQueuedMutations();
+          if (typeof syncOfflineSales === "function") syncOfflineSales();
+          return true;
+        }
+      } catch (_) {}
+      if (!document.hidden) {
+        updateAppOnlineStatus(true);
+      }
+      return false;
+    })().finally(() => {
+      _offlineVerifyPromise = null;
+    });
+
+    return _offlineVerifyPromise;
   }
   window.verifyServerConnectivity = verifyServerConnectivity;
   window._scheduleOfflineRecheck = _scheduleOfflineRecheck;
 
   window.addEventListener("online", () => {
-    verifyServerConnectivity();
+    verifyServerConnectivity(true);
   });
   window.addEventListener("focus", () => {
-    const b = document.getElementById("app-offline-banner");
-    if ((b && b.style.display !== "none") || !navigator.onLine) {
-      verifyServerConnectivity();
-    }
+    verifyServerConnectivity(false);
   });
   window.addEventListener("pageshow", () => {
-    verifyServerConnectivity();
+    verifyServerConnectivity(true);
   });
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) {
-      const b = document.getElementById("app-offline-banner");
-      if ((b && b.style.display !== "none") || !navigator.onLine) {
-        verifyServerConnectivity();
-      }
+      verifyServerConnectivity(window._isServerOnline === false);
     }
   });
-  window.addEventListener("offline", () => {
-    // Double check with real server ping (2 attempts) before marking offline to avoid mobile OS false alarms
-    verifyServerConnectivity().then((ok) => {
-      if (!ok && !document.hidden) updateAppOnlineStatus(true);
+  if (navigator.connection && typeof navigator.connection.addEventListener === "function") {
+    navigator.connection.addEventListener("change", () => {
+      verifyServerConnectivity(true);
     });
+  }
+  window.addEventListener("offline", () => {
+    // Double check with real server ping before marking offline to avoid mobile OS false alarms
+    verifyServerConnectivity(true);
   });
-  // Only check connectivity on boot if browser claims offline; otherwise let normal boot fetches work without extra delay
-  if (!navigator.onLine) verifyServerConnectivity();
-  setInterval(verifyServerConnectivity, 120000);
+  // Verify on boot right away with zero-DB ?ping=1 and keep status continuously accurate every 30s
+  verifyServerConnectivity(true);
+  setInterval(() => {
+    verifyServerConnectivity(false);
+  }, 30000);
 });
 
 function initNavigation() {
@@ -2195,6 +2242,9 @@ function initSockets() {
   });
 
   socket.on("db_updated", (data) => {
+    if (typeof window.updateAppOnlineStatus === "function") {
+      window.updateAppOnlineStatus(false);
+    }
     if (!isMyTenantEvent(data)) return; // Ignore events from other companies / tenant databases
     if (data.module === "employees") {
       if (USER_PERMISSIONS.can_see_hr) loadEmployees();
@@ -2939,13 +2989,13 @@ async function _fetchWithTimeout(url, options, timeoutMs = 15000) {
   }
 }
 
-async function _isServerPingReachable() {
-  for (let i = 0; i < 2; i++) {
+async function _isServerPingReachable(attempts = 3) {
+  for (let i = 0; i < attempts; i++) {
     try {
-      const res = await _fetchWithTimeout(`${API_URL}/system/status?ping=1`, { cache: "no-store" }, 7500);
+      const res = await _fetchWithTimeout(`${API_URL}/system/status?ping=1&_t=${Date.now()}`, { cache: "no-store" }, 7500);
       if (res && res.ok) return true;
     } catch (_) {}
-    if (i === 0) await new Promise((r) => setTimeout(r, 450));
+    if (i < attempts - 1) await new Promise((r) => setTimeout(r, (i + 1) * 700));
   }
   return false;
 }
@@ -3110,10 +3160,11 @@ async function fetchAuth(url, options = {}) {
 
     const isSilentCheck = Boolean(options && options.silentOffline);
     const isTabBackgrounded = typeof document !== "undefined" && Boolean(document.hidden);
+    let serverReachable = true;
 
     // Do not flash global Offline Mode banner on background/tab-sleep aborts or silent non-critical image fetches
     if (!isSilentCheck && !isTabBackgrounded) {
-      const serverReachable = await _isServerPingReachable();
+      serverReachable = await _isServerPingReachable(3);
       if (serverReachable) {
         if (typeof window.updateAppOnlineStatus === "function") {
           window.updateAppOnlineStatus(false);
@@ -3134,8 +3185,8 @@ async function fetchAuth(url, options = {}) {
       }
     }
 
-    // Queue mutation if offline on POST/PUT/PATCH/DELETE
-    if (window.OfflineDB && ["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
+    // Queue mutation ONLY when genuinely offline (server unreachable) so online glitches never pollute sync_queue
+    if (!serverReachable && window.OfflineDB && ["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
       await window.OfflineDB.queueMutation(url, method, options);
       showToast("Offline: Action queued locally. Will sync automatically once connection restores.", "info");
       return new Response(

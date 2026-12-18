@@ -254,6 +254,9 @@ setInterval(
 let _cachedSystemDbStatus = "connected";
 let _cachedSystemDbCheckedAt = 0;
 app.get("/api/system/status", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Expires", "0");
   const skipDb = req.query.ping === "1" || req.query.skip_db === "1";
   const now = Date.now();
   if (!skipDb && db.pool && now - _cachedSystemDbCheckedAt > 60000) {
@@ -273,6 +276,7 @@ app.get("/api/system/status", async (req, res) => {
   // Always return 200 so Render/Cloud health checks do NOT terminate or cycle the container
   res.json({
     status: "ok",
+    ts: now,
     dbStatus: _cachedSystemDbStatus,
     dbType: db.pool ? "postgres" : "sqlite",
     version: "1.0.0 (Enterprise)",
