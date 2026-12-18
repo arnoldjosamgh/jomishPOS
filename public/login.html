@@ -763,6 +763,15 @@ window.onunhandledrejection = function(e) {
     // Apply full-screen tile mode immediately (screen-select is active on load)
     document.body.classList.add('tiles-mode');
 
+    // ───── Ensure Service Worker is up-to-date right on login (prevents phones keeping stale offline code) ─────
+    if ('serviceWorker' in navigator) {
+        window.addEventListener('load', () => {
+            navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' })
+                .then((reg) => reg.update().catch(() => {}))
+                .catch(() => {});
+        });
+    }
+
     // ───── PWA Install Prompt ─────
     (function initPWAInstallBanner() {
         const DISMISSED_KEY = 'jomish_pwa_dismissed';

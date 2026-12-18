@@ -5,6 +5,7 @@ const BASE_URL =
     : "";
 window.API_URL = `${BASE_URL}/api`;
 const API_URL = window.API_URL;
+const CLIENT_BUILD_VERSION = 68;
 let USER_ROLE = "";
 let USER_NAME = "";
 window._hasActiveCashierShift = false;
@@ -145,7 +146,7 @@ document.addEventListener("DOMContentLoaded", applyTheme);
 (async function checkEnvironmentBadge() {
   try {
     const isStagingHost = window.location.hostname.includes("staging") || window.location.hostname.includes("test");
-    const res = await fetch(`${API_URL}/system/status`).catch(() => null);
+    const res = await fetch(`${API_URL}/system/status?ping=1&_t=${Date.now()}`, { cache: "no-store" }).catch(() => null);
     const data = res && res.ok ? await res.json() : null;
     if (isStagingHost || (data && data.env === "staging")) {
       const b = document.getElementById("pos-staging-badge");
@@ -634,10 +635,17 @@ document.addEventListener("DOMContentLoaded", () => {
   if (btnCloseScan)
     btnCloseScan.addEventListener("click", () => window.closeScanSession());
 
-  // POS Search
+  // POS Search (filter already-loaded products locally without hammering the database on every keystroke)
   const posSearch = document.getElementById("pos-search");
   if (posSearch)
-    posSearch.addEventListener("input", (e) => loadPOSProducts(e.target.value));
+    posSearch.addEventListener("input", (e) => {
+      const term = e.target.value || "";
+      if (typeof cachedProducts !== "undefined" && Array.isArray(cachedProducts) && cachedProducts.length > 0 && typeof _renderPOSGrid === "function") {
+        _renderPOSGrid(cachedProducts, term);
+      } else {
+        loadPOSProducts(term);
+      }
+    });
 
   // Inventory Search in Admin Portal
   const invSearch = document.getElementById("inventory-search");
@@ -832,6 +840,13 @@ document.addEventListener("DOMContentLoaded", () => {
     const banner = document.getElementById("app-offline-banner");
     if (banner) banner.style.display = "none";
     _updateConnPills(true, 0);
+    if (window._pendingCodNeedsRetry) {
+      const pendView = document.getElementById("pos-pending-view");
+      if (pendView && !pendView.classList.contains("hidden") && typeof _schedulePendingCodReload === "function") {
+        window._pendingCodNeedsRetry = false;
+        _schedulePendingCodReload();
+      }
+    }
   }
 
   function _scheduleOfflineRecheck(delayMs = 5000) {
@@ -911,18 +926,22 @@ document.addEventListener("DOMContentLoaded", () => {
         const ok = typeof _isServerPingReachable === "function" ? await _isServerPingReachable(wasOffline ? 1 : 2) : false;
         if (ok) {
           _hideOfflineBanner();
-          if (wasOffline) {
-            const pendView = document.getElementById("pos-pending-view");
-            if (pendView && !pendView.classList.contains("hidden") && typeof loadPendingCOD === "function") {
-              loadPendingCOD(true);
-            }
+          const pendView = document.getElementById("pos-pending-view");
+          const listEl = document.getElementById("cod-list-container");
+          const hasCodErr = Boolean(window._pendingCodNeedsRetry || (listEl && listEl.textContent.includes("Could not connect to server")));
+          if ((wasOffline || hasCodErr) && pendView && !pendView.classList.contains("hidden") && typeof loadPendingCOD === "function") {
+            window._pendingCodNeedsRetry = false;
+            loadPendingCOD(true);
           }
           if (typeof syncQueuedMutations === "function") syncQueuedMutations();
           if (typeof syncOfflineSales === "function") syncOfflineSales();
           return true;
         }
       } catch (_) {}
-      if (!document.hidden) {
+      // If socket is actively connected or we had a real server response within 8s, allow mobile radio brief jitter without false offline banner
+      const recentlyAcked = Date.now() - (window._lastServerAckAt || 0) < 8000;
+      const socketAlive = Boolean(window._socket && window._socket.connected);
+      if (!document.hidden && !(socketAlive && recentlyAcked)) {
         updateAppOnlineStatus(true);
       }
       return false;
@@ -2993,7 +3012,25 @@ async function _isServerPingReachable(attempts = 3) {
   for (let i = 0; i < attempts; i++) {
     try {
       const res = await _fetchWithTimeout(`${API_URL}/system/status?ping=1&_t=${Date.now()}`, { cache: "no-store" }, 7500);
-      if (res && res.ok) return true;
+      if (res && res.ok) {
+        window._lastServerAckAt = Date.now();
+        try {
+          const data = await res.clone().json();
+          if (data && data.clientVersion && Number(data.clientVersion) > CLIENT_BUILD_VERSION) {
+            if ("serviceWorker" in navigator) {
+              navigator.serviceWorker.getRegistration().then((r) => { if (r) r.update().catch(() => {}); }).catch(() => {});
+            }
+            const isBusy =
+              (typeof posCart !== "undefined" && Array.isArray(posCart) && posCart.length > 0) ||
+              Boolean((typeof _currentEditOrder !== "undefined" && _currentEditOrder) || window._pendingOrderId || window._isConfirmingPayment);
+            if (!isBusy && !window._clientVersionReloadScheduled) {
+              window._clientVersionReloadScheduled = true;
+              setTimeout(() => window.location.reload(), 600);
+            }
+          }
+        } catch (_) {}
+        return true;
+      }
     } catch (_) {}
     if (i < attempts - 1) await new Promise((r) => setTimeout(r, (i + 1) * 700));
   }
@@ -3058,7 +3095,7 @@ async function fetchAuth(url, options = {}) {
     let lastErr = null;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       try {
-        res = await _fetchWithTimeout(url, options, 15000);
+        res = await _fetchWithTimeout(url, options, 20000);
         if (attempt < maxAttempts - 1 && [429, 502, 503, 504].includes(res.status)) {
           const waitMs = (attempt === 0 ? 350 : 900) + Math.floor(Math.random() * 250);
           await new Promise((r) => setTimeout(r, waitMs));
@@ -3077,6 +3114,7 @@ async function fetchAuth(url, options = {}) {
       }
     }
     if (!res && lastErr) throw lastErr;
+    window._lastServerAckAt = Date.now();
 
     // If server responded, we are online: auto-heal offline banner cleanly via sequence-safe helper
     if (typeof window.updateAppOnlineStatus === "function") {
@@ -10627,7 +10665,7 @@ async function validateSession() {
 
 async function loadSystemStatus() {
   try {
-    const res = await fetch(`${API_URL}/system/status`);
+    const res = await fetch(`${API_URL}/system/status?ping=1&_t=${Date.now()}`, { cache: "no-store" });
     const data = await res.json();
     const dbStatus = document.getElementById("db-type-status");
     if (dbStatus) {
@@ -10643,13 +10681,11 @@ async function loadSystemStatus() {
 
     const staffCount = document.getElementById("total-staff-status");
     if (staffCount) {
-      const empRes = await fetch(`${API_URL}/employees`, {
-        headers: {
-          Authorization: `Bearer ${localStorage.getItem("jomish_token")}`,
-        },
-      });
-      const empData = await empRes.json();
-      staffCount.innerText = (empData.employees?.length || 0) + " Members";
+      const empRes = await fetchAuth(`${API_URL}/employees`, { silentOffline: true });
+      if (empRes.ok) {
+        const empData = await empRes.json();
+        staffCount.innerText = (empData.employees?.length || 0) + " Members";
+      }
     }
   } catch (e) {
     console.error("System status fetch failed", e);
@@ -14135,6 +14171,7 @@ window.loadPendingCOD = async function (force = true) {
       const fetchUrl = `${API_URL}/deliveries/pending-cod?force_refresh=1&_t=${Date.now()}`;
       const res = await fetchAuth(fetchUrl);
       if (res.ok) {
+        window._pendingCodNeedsRetry = false;
         const deliveries = await res.json();
         const badge = document.getElementById("cod-badge-count");
 
@@ -14162,6 +14199,7 @@ window.loadPendingCOD = async function (force = true) {
       }
     } catch (e) {
       console.error("Failed to load pending COD:", e);
+      window._pendingCodNeedsRetry = true;
       if (listContainer) {
         if (Array.isArray(_allPendingOrders) && _allPendingOrders.length > 0) {
           const existingWarn = document.getElementById("pending-cod-retry-banner");

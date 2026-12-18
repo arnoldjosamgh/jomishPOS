@@ -1795,8 +1795,15 @@
             </div>
         </div>
     </div>
+    <script>
+        if ('serviceWorker' in navigator) {
+            navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).then(function(reg) {
+                reg.update().catch(function(){});
+            }).catch(function(){});
+        }
+    </script>
     <script src="offline-db.js?v=4"></script>
     <script src="liquid-glass.js?v=3"></script>
-    <script src="app.js?v=67"></script>
+    <script src="app.js?v=68"></script>
 </body>
 </html>

@@ -99,8 +99,9 @@ if (config.dbType === 'postgres') {
     const poolConfig = {
         ...(typeof config.postgres === 'object' ? config.postgres : {}),
         max: parseInt(process.env.PGPOOL_MAX || '8', 10),
+        min: parseInt(process.env.PGPOOL_MIN || '2', 10),
         connectionTimeoutMillis: 25000, // Allow queued burst queries without premature connect timeout over WAN
-        idleTimeoutMillis: 15000, // close idle connections after 15s so dead sockets are dropped
+        idleTimeoutMillis: 120000, // keep warm TLS connections for 2m so Aiven bursts avoid 2s TLS handshakes
         statement_timeout: 20000, // 20s statement timeout to prevent hung queries from freezing connection
         query_timeout: 20000,
         keepAlive: true,
@@ -499,57 +500,72 @@ if (config.dbType === 'postgres') {
                         }
                     }
 
-                    // Guarantee receipt_no sequence and resilient trigger (do NOT overwrite running/recycled sequence)
-                    await c2.query(`ALTER TABLE transactions ADD COLUMN IF NOT EXISTS receipt_no INTEGER`).catch(() => { });
-                    await c2.query(`CREATE SEQUENCE IF NOT EXISTS receipt_no_seq START WITH 1`).catch(() => { });
-                    await c2.query(`
-                        CREATE OR REPLACE FUNCTION assign_receipt_no()
-                        RETURNS TRIGGER AS $$
-                        BEGIN
-                            IF NEW.receipt_no IS NULL THEN
-                                BEGIN
-                                    NEW.receipt_no := nextval('receipt_no_seq');
-                                EXCEPTION WHEN OTHERS THEN
-                                    SELECT COALESCE(MAX(receipt_no), 0) + 1 INTO NEW.receipt_no FROM transactions;
-                                END;
-                            END IF;
-                            RETURN NEW;
-                        END;
-                        $$ LANGUAGE plpgsql;
-                    `).catch(() => { });
-                    await c2.query(`DROP TRIGGER IF EXISTS trg_assign_receipt_no ON transactions`).catch(() => { });
-                    await c2.query(`
-                        CREATE TRIGGER trg_assign_receipt_no
-                        BEFORE INSERT ON transactions
-                        FOR EACH ROW
-                        EXECUTE FUNCTION assign_receipt_no()
-                    `).catch(() => { });
+                    // Guarantee receipt_no and invoice_number sequences & triggers only if missing (avoid ALTER/DROP lock per boot)
+                    const trgCheck = await c2.query(`
+                        SELECT tgname FROM pg_trigger
+                        WHERE tgname IN ('trg_assign_receipt_no', 'trg_assign_invoice_number')
+                          AND NOT tgisinternal
+                    `).catch(() => ({ rows: [] }));
+                    const existingTrgs = new Set((trgCheck.rows || []).map(r => r.tgname));
 
-                    // Guarantee invoice_number sequence and resilient trigger on pos_orders (never overwrite running/recycled sequence)
-                    await c2.query(`ALTER TABLE pos_orders ADD COLUMN IF NOT EXISTS invoice_number INTEGER`).catch(() => { });
-                    await c2.query(`CREATE SEQUENCE IF NOT EXISTS invoice_no_seq START WITH 1`).catch(() => { });
-                    await c2.query(`
-                        CREATE OR REPLACE FUNCTION assign_invoice_number()
-                        RETURNS TRIGGER AS $$
-                        BEGIN
-                            IF NEW.invoice_number IS NULL THEN
-                                BEGIN
-                                    NEW.invoice_number := nextval('invoice_no_seq');
-                                EXCEPTION WHEN OTHERS THEN
-                                    SELECT COALESCE(MAX(invoice_number), 0) + 1 INTO NEW.invoice_number FROM pos_orders;
-                                END;
-                            END IF;
-                            RETURN NEW;
-                        END;
-                        $$ LANGUAGE plpgsql;
-                    `).catch(() => { });
-                    await c2.query(`DROP TRIGGER IF EXISTS trg_assign_invoice_number ON pos_orders`).catch(() => { });
-                    await c2.query(`
-                        CREATE TRIGGER trg_assign_invoice_number
-                        BEFORE INSERT ON pos_orders
-                        FOR EACH ROW
-                        EXECUTE FUNCTION assign_invoice_number()
-                    `).catch(() => { });
+                    if (!existingTrgs.has('trg_assign_receipt_no')) {
+                        await c2.query(`ALTER TABLE transactions ADD COLUMN IF NOT EXISTS receipt_no INTEGER`).catch(() => { });
+                        await c2.query(`CREATE SEQUENCE IF NOT EXISTS receipt_no_seq START WITH 1`).catch(() => { });
+                        await c2.query(`
+                            CREATE OR REPLACE FUNCTION assign_receipt_no()
+                            RETURNS TRIGGER AS $$
+                            BEGIN
+                                IF NEW.receipt_no IS NULL THEN
+                                    BEGIN
+                                        NEW.receipt_no := nextval('receipt_no_seq');
+                                    EXCEPTION WHEN OTHERS THEN
+                                        SELECT COALESCE(MAX(receipt_no), 0) + 1 INTO NEW.receipt_no FROM transactions;
+                                    END;
+                                END IF;
+                                RETURN NEW;
+                            END;
+                            $$ LANGUAGE plpgsql;
+                        `).catch(() => { });
+                        await c2.query(`
+                            CREATE TRIGGER trg_assign_receipt_no
+                            BEFORE INSERT ON transactions
+                            FOR EACH ROW
+                            EXECUTE FUNCTION assign_receipt_no()
+                        `).catch(() => { });
+                    }
+
+                    if (!existingTrgs.has('trg_assign_invoice_number')) {
+                        await c2.query(`ALTER TABLE pos_orders ADD COLUMN IF NOT EXISTS invoice_number INTEGER`).catch(() => { });
+                        await c2.query(`CREATE SEQUENCE IF NOT EXISTS invoice_no_seq START WITH 1`).catch(() => { });
+                        await c2.query(`
+                            CREATE OR REPLACE FUNCTION assign_invoice_number()
+                            RETURNS TRIGGER AS $$
+                            BEGIN
+                                IF NEW.invoice_number IS NULL THEN
+                                    BEGIN
+                                        NEW.invoice_number := nextval('invoice_no_seq');
+                                    EXCEPTION WHEN OTHERS THEN
+                                        SELECT COALESCE(MAX(invoice_number), 0) + 1 INTO NEW.invoice_number FROM pos_orders;
+                                    END;
+                                END IF;
+                                RETURN NEW;
+                            END;
+                            $$ LANGUAGE plpgsql;
+                        `).catch(() => { });
+                        await c2.query(`
+                            CREATE TRIGGER trg_assign_invoice_number
+                            BEFORE INSERT ON pos_orders
+                            FOR EACH ROW
+                            EXECUTE FUNCTION assign_invoice_number()
+                        `).catch(() => { });
+                    }
+
+                    // Ensure hot-path POS pending/order indexes exist
+                    await c2.query(`CREATE INDEX IF NOT EXISTS idx_pos_orders_pm_date ON pos_orders(payment_method, order_date DESC)`).catch(() => { });
+                    await c2.query(`CREATE INDEX IF NOT EXISTS idx_pos_orders_tx_id ON pos_orders(transaction_id)`).catch(() => { });
+                    await c2.query(`CREATE INDEX IF NOT EXISTS idx_pos_orders_waiter_id ON pos_orders(waiter_id)`).catch(() => { });
+                    await c2.query(`CREATE INDEX IF NOT EXISTS idx_deliveries_order_id ON deliveries(order_id)`).catch(() => { });
+                    await c2.query(`CREATE INDEX IF NOT EXISTS idx_transactions_pay_status ON transactions(payment_status)`).catch(() => { });
 
                     console.log(`[MIGRATE] Schema "${schemaName}" tables, receipt_no & invoice_no sequences verified OK.`);
 
@@ -574,10 +590,10 @@ if (config.dbType === 'postgres') {
                                 const healedMethod = (payStatus === 'PAID' && ord.payment_method === 'COD') ? 'CASH' : ord.payment_method;
                                 const desc = (ord.payment_method === 'INVOICE' ? 'Invoice Sale' : 'POS Sale') + (ord.invoice_number ? ` (INV #${ord.invoice_number})` : '') + (payStatus === 'PAID' ? ' [Auto-resolved]' : '');
                                 const insRes = await c2.query(`
-                                    INSERT INTO transactions (amount, type, category, description, transaction_date, recorded_by, payment_method, payment_status)
-                                    VALUES ($1, $2, 'Sales', $3, $4, $5, $6, $7)
+                                    INSERT INTO transactions (amount, type, description, transaction_date, recorded_by, payment_status)
+                                    VALUES ($1, $2, $3, $4, $5, $6)
                                     RETURNING id
-                                `, [ord.total_amount, txType, desc, ord.order_date || new Date().toISOString(), ord.cashier_id || 1, healedMethod || 'CASH', payStatus]);
+                                `, [ord.total_amount, txType, desc, ord.order_date || new Date().toISOString(), ord.cashier_id || 1, payStatus]);
                                 const newTxId = insRes.rows[0].id;
                                 await c2.query(`UPDATE pos_orders SET transaction_id = $1, payment_method = $2 WHERE id = $3`, [newTxId, healedMethod || ord.payment_method || 'CASH', ord.id]);
                             }
@@ -2140,6 +2156,13 @@ if (config.dbType === 'postgres') {
                         try {
                             sc_client = await db.acquireClientWithRetry();
                             await sc_client.query(`SET search_path TO "${sc}"`);
+                            const spVerRes = await sc_client.query(
+                                `SELECT value FROM system_info WHERE key = 'safety_patch_v'`
+                            ).catch(() => null);
+                            const spVer = spVerRes && spVerRes.rows && spVerRes.rows[0] ? parseInt(spVerRes.rows[0].value, 10) : 0;
+                            if (spVer >= CURRENT_VERSION) {
+                                continue;
+                            }
                             // Ensure low_stock_threshold column exists
                             await sc_client.query(
                                 `ALTER TABLE products ADD COLUMN IF NOT EXISTS low_stock_threshold INTEGER DEFAULT 10`
@@ -2270,6 +2293,10 @@ if (config.dbType === 'postgres') {
                                 WHERE c.pos_order_id = p.id
                                   AND (c.served_by IS NULL OR TRIM(c.served_by) = '')
                             `).catch(() => { });
+                            await sc_client.query(`
+                                INSERT INTO system_info (key, value) VALUES ('safety_patch_v', $1)
+                                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+                            `, [String(CURRENT_VERSION)]).catch(() => { });
                             console.log(`[SAFETY PATCH] Schema "${sc}" — low_stock_threshold, stock_movements, invoice_number, discount_amount, client_uuid, receipt_no, credit_records.served_by & shifts schema OK.`);
                         } catch (patchErr) {
                             if (!patchErr.message.includes('already exists') && !patchErr.message.includes('duplicate column')) {

@@ -143,8 +143,15 @@ function getCache(schema, key) {
 function setCache(schema, key, val, ttlSec) {
   _cache.set(`${schema}:${key}`, { val, exp: Date.now() + ttlSec * 1000 });
 }
+const CLIENT_BUILD_VERSION = 68;
+
 function bustCache(schema, ...keys) {
-  keys.forEach((k) => _cache.delete(`${schema}:${k}`));
+  keys.forEach((k) => {
+    _cache.delete(`${schema}:${k}`);
+    if (k === "products" && typeof _productsBurstCache !== "undefined") {
+      _productsBurstCache.delete(schema);
+    }
+  });
 }
 function getSchema() {
   return asyncLocalStorage.getStore() || "public";
@@ -277,6 +284,7 @@ app.get("/api/system/status", async (req, res) => {
   res.json({
     status: "ok",
     ts: now,
+    clientVersion: CLIENT_BUILD_VERSION,
     dbStatus: _cachedSystemDbStatus,
     dbType: db.pool ? "postgres" : "sqlite",
     version: "1.0.0 (Enterprise)",
@@ -2817,6 +2825,90 @@ del "%~f0"
 });
 
 // 5. POS (Point of Sale)
+const _productsBurstCache = new Map(); // schema -> { data, ts, inFlight }
+
+async function _queryProductsFastPostgres(schema, todayStartSql) {
+  const client = await (db.acquireClientWithRetry ? db.acquireClientWithRetry() : db.pool.connect());
+  let clientErr = null;
+  try {
+    await client.query(`SET search_path TO "${schema}", public`);
+    const prodRes = await client.query("SELECT id, name, category, price, stock, barcode, barcode_end, buying_price, track_stock, low_stock_threshold, CASE WHEN photo_base64 IS NOT NULL AND LENGTH(photo_base64) > 50 THEN 1 ELSE 0 END AS has_photo FROM products");
+    const bcRes = await client.query("SELECT product_id, barcode FROM product_barcodes");
+    const salesRes = await client.query(
+      `SELECT
+         oi.product_id,
+         oi.product_name,
+         COALESCE(SUM(oi.qty), 0) AS total_sold,
+         COALESCE(SUM(CASE WHEN po.order_date >= $1 THEN oi.qty ELSE 0 END), 0) AS sold_today
+       FROM order_items oi
+       JOIN pos_orders po ON oi.pos_order_id = po.id
+       LEFT JOIN transactions t ON po.transaction_id = t.id
+       WHERE (t.payment_status IS NULL OR t.payment_status != 'PENDING')
+       GROUP BY oi.product_id, oi.product_name`,
+      [todayStartSql]
+    );
+    return {
+      products: prodRes.rows || [],
+      barcodes: bcRes.rows || [],
+      salesRows: salesRes.rows || [],
+    };
+  } catch (err) {
+    clientErr = err;
+    throw err;
+  } finally {
+    client.release(clientErr);
+  }
+}
+
+function _assembleProductsResult(products, barcodes, salesRows) {
+  const barcodeMap = {};
+  if (barcodes) {
+    barcodes.forEach((b) => {
+      if (!barcodeMap[b.product_id]) barcodeMap[b.product_id] = [];
+      barcodeMap[b.product_id].push(b.barcode);
+    });
+  }
+
+  const norm = (s) => String(s || "").toLowerCase().replace(/\s+/g, " ").trim();
+  const prodById = new Map();
+  const prodByName = new Map();
+  const prodSales = new Map();
+
+  products.forEach((p) => {
+    prodById.set(Number(p.id), p);
+    const n = norm(p.name);
+    if (n && !prodByName.has(n)) prodByName.set(n, p);
+    prodSales.set(p.id, { total_sold: 0, sold_today: 0 });
+  });
+
+  if (salesRows) {
+    salesRows.forEach((r) => {
+      const qty = Number(r.total_sold) || 0;
+      const todayQty = Number(r.sold_today) || 0;
+      const pid = Number(r.product_id);
+      const pNameNorm = norm(r.product_name);
+      const matchedProd = (pid && prodById.get(pid)) || (pNameNorm && prodByName.get(pNameNorm));
+      if (matchedProd) {
+        const s = prodSales.get(matchedProd.id);
+        s.total_sold += qty;
+        s.sold_today += todayQty;
+      }
+    });
+  }
+
+  const productsWithDetails = products.map((p) => {
+    const s = prodSales.get(p.id) || { total_sold: 0, sold_today: 0 };
+    return {
+      ...p,
+      additional_barcodes: barcodeMap[p.id] || [],
+      total_sold: s.total_sold,
+      sold_today: s.sold_today,
+    };
+  });
+
+  return { products: productsWithDetails };
+}
+
 app.get("/api/products", authenticateToken, (req, res) => {
   const schema = req.tenantSchema || getSchema();
 
@@ -2826,83 +2918,64 @@ app.get("/api/products", authenticateToken, (req, res) => {
       const cached = getCache(schema, "products");
       if (cached) return res.json(cached);
     }
-    // Exclude photo_base64 from list for performance — use /api/products/:id/photo for individual photos
-    db.all("SELECT id, name, category, price, stock, barcode, barcode_end, buying_price, track_stock, low_stock_threshold, CASE WHEN photo_base64 IS NOT NULL AND LENGTH(photo_base64) > 50 THEN 1 ELSE 0 END AS has_photo FROM products", [], (err, products) => {
-      if (err) return res.status(500).json({ error: err.message });
-      db.all(
-        "SELECT product_id, barcode FROM product_barcodes",
-        [],
-        (err, barcodes) => {
-          const barcodeMap = {};
-          if (!err && barcodes) {
-            barcodes.forEach((b) => {
-              if (!barcodeMap[b.product_id]) barcodeMap[b.product_id] = [];
-              barcodeMap[b.product_id].push(b.barcode);
-            });
-          }
 
-          const todayDateStr = getUgandaTodayDateString();
-          const todayStartIso = new Date(todayDateStr + "T00:00:00+03:00").toISOString();
-          const todayStartSql = todayStartIso.replace("T", " ").replace(/\.\d+Z$/, "");
+    // Coalesce concurrent requests (including force_refresh broadcast storms across 5 devices)
+    const burst = _productsBurstCache.get(schema);
+    if (burst && burst.data && Date.now() - burst.ts < 2000) {
+      return res.json(burst.data);
+    }
+    if (burst && burst.inFlight) {
+      return burst.inFlight
+        .then((result) => res.json(result))
+        .catch((err) => res.status(500).json({ error: err.message }));
+    }
 
-          const salesSql = `
-            SELECT 
-              oi.product_id, 
-              oi.product_name, 
-              COALESCE(SUM(oi.qty), 0) AS total_sold,
-              COALESCE(SUM(CASE WHEN po.order_date >= ? THEN oi.qty ELSE 0 END), 0) AS sold_today
-            FROM order_items oi
-            JOIN pos_orders po ON oi.pos_order_id = po.id
-            LEFT JOIN transactions t ON po.transaction_id = t.id
-            WHERE (t.payment_status IS NULL OR t.payment_status != 'PENDING')
-            GROUP BY oi.product_id, oi.product_name
-          `;
+    const todayDateStr = getUgandaTodayDateString();
+    const todayStartIso = new Date(todayDateStr + "T00:00:00+03:00").toISOString();
+    const todayStartSql = todayStartIso.replace("T", " ").replace(/\.\d+Z$/, "");
 
-          db.all(salesSql, [todayStartSql], (salesErr, salesRows) => {
-            const norm = (s) => String(s || "").toLowerCase().replace(/\s+/g, " ").trim();
-            const prodById = new Map();
-            const prodByName = new Map();
-            const prodSales = new Map();
-
-            products.forEach((p) => {
-              prodById.set(Number(p.id), p);
-              const n = norm(p.name);
-              if (n && !prodByName.has(n)) prodByName.set(n, p);
-              prodSales.set(p.id, { total_sold: 0, sold_today: 0 });
-            });
-
-            if (!salesErr && salesRows) {
-              salesRows.forEach((r) => {
-                const qty = Number(r.total_sold) || 0;
-                const todayQty = Number(r.sold_today) || 0;
-                const pid = Number(r.product_id);
-                const pNameNorm = norm(r.product_name);
-                const matchedProd = (pid && prodById.get(pid)) || (pNameNorm && prodByName.get(pNameNorm));
-                if (matchedProd) {
-                  const s = prodSales.get(matchedProd.id);
-                  s.total_sold += qty;
-                  s.sold_today += todayQty;
-                }
+    const inFlight = db.pool
+      ? _queryProductsFastPostgres(schema, todayStartSql).then(({ products, barcodes, salesRows }) =>
+          _assembleProductsResult(products, barcodes, salesRows)
+        )
+      : new Promise((resolve, reject) => {
+          db.all(
+            "SELECT id, name, category, price, stock, barcode, barcode_end, buying_price, track_stock, low_stock_threshold, CASE WHEN photo_base64 IS NOT NULL AND LENGTH(photo_base64) > 50 THEN 1 ELSE 0 END AS has_photo FROM products",
+            [],
+            (err, products) => {
+              if (err) return reject(err);
+              db.all("SELECT product_id, barcode FROM product_barcodes", [], (_bcErr, barcodes) => {
+                const salesSql = `
+                  SELECT 
+                    oi.product_id, 
+                    oi.product_name, 
+                    COALESCE(SUM(oi.qty), 0) AS total_sold,
+                    COALESCE(SUM(CASE WHEN po.order_date >= ? THEN oi.qty ELSE 0 END), 0) AS sold_today
+                  FROM order_items oi
+                  JOIN pos_orders po ON oi.pos_order_id = po.id
+                  LEFT JOIN transactions t ON po.transaction_id = t.id
+                  WHERE (t.payment_status IS NULL OR t.payment_status != 'PENDING')
+                  GROUP BY oi.product_id, oi.product_name
+                `;
+                db.all(salesSql, [todayStartSql], (salesErr, salesRows) => {
+                  resolve(_assembleProductsResult(products || [], barcodes || [], !salesErr ? salesRows : []));
+                });
               });
             }
+          );
+        });
 
-            const productsWithDetails = products.map((p) => {
-              const s = prodSales.get(p.id) || { total_sold: 0, sold_today: 0 };
-              return {
-                ...p,
-                additional_barcodes: barcodeMap[p.id] || [],
-                total_sold: s.total_sold,
-                sold_today: s.sold_today,
-              };
-            });
-
-            const result = { products: productsWithDetails };
-            setCache(schema, "products", result, 15); // 15s TTL
-            res.json(result);
-          });
-        },
-      );
-    });
+    _productsBurstCache.set(schema, { data: null, ts: 0, inFlight });
+    inFlight
+      .then((result) => {
+        setCache(schema, "products", result, 15);
+        _productsBurstCache.set(schema, { data: result, ts: Date.now(), inFlight: null });
+        res.json(result);
+      })
+      .catch((err) => {
+        _productsBurstCache.delete(schema);
+        res.status(500).json({ error: err.message });
+      });
   });
 });
 
@@ -4092,12 +4165,67 @@ app.post("/api/checkout", authenticateToken, async (req, res) => {
 
 // ── CASHIER SHIFTS MANAGEMENT ──────────────────────────────────────────
 const _ensuredCashierShiftSchemas = new Set();
+const _ensuringCashierShiftPromises = new Map();
 function ensureCashierShiftsSchema(callback) {
   const schema = getSchema();
   if (_ensuredCashierShiftSchemas.has(schema)) {
     if (typeof callback === "function") callback();
     return;
   }
+
+  if (db.pool) {
+    let p = _ensuringCashierShiftPromises.get(schema);
+    if (!p) {
+      p = (async () => {
+        const client = await (db.acquireClientWithRetry ? db.acquireClientWithRetry() : db.pool.connect());
+        let clientErr = null;
+        try {
+          await client.query(`SET search_path TO "${schema}", public`);
+          const chk = await client.query(
+            `SELECT 1 FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'cashier_shifts' AND column_name = 'income_transactions'`,
+            [schema]
+          ).catch(() => ({ rows: [] }));
+          if (!chk.rows || chk.rows.length === 0) {
+            await client.query(`CREATE TABLE IF NOT EXISTS cashier_shifts (
+              id SERIAL PRIMARY KEY, cashier_id INTEGER, start_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+              end_time TIMESTAMP, start_cash REAL DEFAULT 0, end_cash REAL DEFAULT 0, counted_cash REAL DEFAULT 0,
+              difference REAL DEFAULT 0, cash_sales REAL DEFAULT 0, momo_sales REAL DEFAULT 0, total_sales REAL DEFAULT 0,
+              expenses REAL DEFAULT 0, cash_in REAL DEFAULT 0, discount_amount REAL DEFAULT 0, invoice_collected REAL DEFAULT 0,
+              status TEXT DEFAULT 'OPEN'
+            )`).catch(() => {});
+            const alters = [
+              "ALTER TABLE cashier_shifts ADD COLUMN IF NOT EXISTS start_time TIMESTAMP",
+              "ALTER TABLE cashier_shifts ADD COLUMN IF NOT EXISTS counted_cash REAL DEFAULT 0",
+              "ALTER TABLE cashier_shifts ADD COLUMN IF NOT EXISTS difference REAL DEFAULT 0",
+              "ALTER TABLE cashier_shifts ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'OPEN'",
+              "ALTER TABLE cashier_shifts ADD COLUMN IF NOT EXISTS invoice_collected REAL DEFAULT 0",
+              "ALTER TABLE cashier_shifts ADD COLUMN IF NOT EXISTS cash_in REAL DEFAULT 0",
+              "ALTER TABLE cashier_shifts ADD COLUMN IF NOT EXISTS discount_amount REAL DEFAULT 0",
+              "ALTER TABLE cashier_shifts ADD COLUMN IF NOT EXISTS income_transactions REAL DEFAULT 0",
+              "ALTER TABLE cashier_shifts ALTER COLUMN end_time DROP DEFAULT",
+              "ALTER TABLE cashier_shifts ALTER COLUMN start_time SET DEFAULT CURRENT_TIMESTAMP",
+              "UPDATE cashier_shifts SET status = 'CLOSED' WHERE end_time IS NOT NULL AND status = 'OPEN'",
+            ];
+            for (const sql of alters) {
+              await client.query(sql).catch(() => {});
+            }
+          }
+          _ensuredCashierShiftSchemas.add(schema);
+        } catch (e) {
+          clientErr = e;
+        } finally {
+          client.release(clientErr);
+          _ensuringCashierShiftPromises.delete(schema);
+        }
+      })();
+      _ensuringCashierShiftPromises.set(schema, p);
+    }
+    p.finally(() => {
+      if (typeof callback === "function") callback();
+    });
+    return;
+  }
+
   db.run(`CREATE TABLE IF NOT EXISTS cashier_shifts (
       id SERIAL PRIMARY KEY, cashier_id INTEGER, start_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
       end_time TIMESTAMP, start_cash REAL DEFAULT 0, end_cash REAL DEFAULT 0, counted_cash REAL DEFAULT 0,
@@ -7487,7 +7615,7 @@ app.get("/api/deliveries/pending-cod", authenticateToken, async (req, res) => {
     const userFirstName = rawName.trim().split(/\s+/)[0] || "";
     const cacheKey = `${currentSchema}:${userRole === "WAITER" ? `W_${req.user.id}` : "ALL"}`;
     const cachedEntry = _pendingCodCache.get(cacheKey);
-    if (cachedEntry && cachedEntry.data && Date.now() - cachedEntry.ts < 1500) {
+    if (cachedEntry && cachedEntry.data && Date.now() - cachedEntry.ts < 2500) {
       return res.json(cachedEntry.data);
     }
     if (cachedEntry && cachedEntry.inFlight) {
@@ -7498,6 +7626,9 @@ app.get("/api/deliveries/pending-cod", authenticateToken, async (req, res) => {
 
     // Only show pending orders from the last 30 days — anything older is a stale/orphaned record
     const cutoff30Days = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+    const itemsExpr = db.pool
+      ? `, COALESCE((SELECT json_agg(json_build_object('id', oi.product_id, 'name', oi.product_name, 'qty', oi.qty, 'price', oi.price, 'total', oi.total)) FROM order_items oi WHERE oi.pos_order_id = p.id), '[]'::json) as items`
+      : "";
 
     // The POS Pending tab ONLY shows COD (table / walk-in / waiter) orders.
     // INVOICE orders are managed exclusively in the Finance Hub → Customer Invoices tab.
@@ -7516,7 +7647,7 @@ app.get("/api/deliveries/pending-cod", authenticateToken, async (req, res) => {
               p.buyer_name,
               p.buyer_phone,
               COALESCE(p.served_by, CASE WHEN LOWER(ew.role) = 'waiter' THEN ew.first_name WHEN LOWER(ec.role) = 'waiter' THEN ec.first_name ELSE NULL END) as served_by,
-              COALESCE(p.waiter_id, CASE WHEN LOWER(ew.role) = 'waiter' THEN ew.id WHEN LOWER(ec.role) = 'waiter' THEN ec.id ELSE NULL END) as waiter_id
+              COALESCE(p.waiter_id, CASE WHEN LOWER(ew.role) = 'waiter' THEN ew.id WHEN LOWER(ec.role) = 'waiter' THEN ec.id ELSE NULL END) as waiter_id${itemsExpr}
           FROM pos_orders p
           LEFT JOIN transactions t ON p.transaction_id = t.id
           LEFT JOIN deliveries d ON d.order_id = p.id
@@ -7549,6 +7680,16 @@ app.get("/api/deliveries/pending-cod", authenticateToken, async (req, res) => {
       db.all(sql, params, (err, rows) => {
         if (err) return reject(err);
         if (!rows || rows.length === 0) return resolve([]);
+        if (db.pool) {
+          rows.forEach((r) => {
+            if (typeof r.items === "string") {
+              try { r.items = JSON.parse(r.items); } catch (_) { r.items = []; }
+            } else if (!Array.isArray(r.items)) {
+              r.items = [];
+            }
+          });
+          return resolve(rows);
+        }
         const orderIds = rows.map((r) => parseInt(r.pos_order_id, 10)).filter((id) => !isNaN(id) && id > 0);
         if (!orderIds.length) {
           rows.forEach(r => r.items = []);
