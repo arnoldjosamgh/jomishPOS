@@ -4,7 +4,7 @@
    Neumorphic light theme with tactile 3D buttons & inputs
    ============================================================ */
 
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+/* Fonts loaded asynchronously from HTML so restricted networks never stall CSS parsing */
 
 :root {
   --background:   #dfe3ea;

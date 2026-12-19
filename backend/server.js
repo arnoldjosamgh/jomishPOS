@@ -143,7 +143,7 @@ function getCache(schema, key) {
 function setCache(schema, key, val, ttlSec) {
   _cache.set(`${schema}:${key}`, { val, exp: Date.now() + ttlSec * 1000 });
 }
-const CLIENT_BUILD_VERSION = 68;
+const CLIENT_BUILD_VERSION = 69;
 
 function bustCache(schema, ...keys) {
   keys.forEach((k) => {

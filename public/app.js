@@ -5,7 +5,7 @@ const BASE_URL =
     : "";
 window.API_URL = `${BASE_URL}/api`;
 const API_URL = window.API_URL;
-const CLIENT_BUILD_VERSION = 68;
+const CLIENT_BUILD_VERSION = 69;
 let USER_ROLE = "";
 let USER_NAME = "";
 window._hasActiveCashierShift = false;
@@ -3011,7 +3011,7 @@ async function _fetchWithTimeout(url, options, timeoutMs = 15000) {
 async function _isServerPingReachable(attempts = 3) {
   for (let i = 0; i < attempts; i++) {
     try {
-      const res = await _fetchWithTimeout(`${API_URL}/system/status?ping=1&_t=${Date.now()}`, { cache: "no-store" }, 7500);
+      const res = await _fetchWithTimeout(`${API_URL}/system/status?ping=1&_t=${Date.now()}`, { cache: "no-store" }, 10000);
       if (res && res.ok) {
         window._lastServerAckAt = Date.now();
         try {

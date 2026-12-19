@@ -4,7 +4,7 @@
    Ultra-sleek, vibrant, and highly interactive
    ============================================================ */
 
-@import url('https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800&display=swap');
+/* Fonts loaded asynchronously from HTML so restricted networks never stall CSS parsing */
 
 :root {
   /* Premium Light Theme */

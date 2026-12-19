@@ -732,8 +732,8 @@ window.onunhandledrejection = function(e) {
         for (let i = 0; i < 2; i++) {
             try {
                 const controller = new AbortController();
-                const tId = setTimeout(() => controller.abort(), 7000);
-                const res = await fetch(`${BASE}/api/system/status?ping=1`, { cache: 'no-store', signal: controller.signal });
+                const tId = setTimeout(() => controller.abort(), 10000);
+                const res = await fetch(`${BASE}/api/system/status?ping=1&_t=${Date.now()}`, { cache: 'no-store', signal: controller.signal });
                 clearTimeout(tId);
                 if (res.ok) {
                     banner.style.display = 'none';

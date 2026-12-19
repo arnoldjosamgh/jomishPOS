@@ -3,16 +3,23 @@
 // Handles: Offline caching + Push Notifications
 // ============================================================
 
-const CACHE_NAME = 'jomish-v17';
+const CACHE_NAME = 'jomish-v18';
 const STATIC_ASSETS = [
     '/login.html',
     '/index.html',
     '/style.css',
+    '/premium-theme.css',
+    '/skeu-patch.css',
+    '/liquid-glass.css',
     '/app.js',
+    '/liquid-glass.js',
     '/offline-db.js',
+    '/kiosk-lock.js',
     '/manifest.json',
     '/favicon.png',
-    '/lib/bcryptjs.min.js'
+    '/lib/bcryptjs.min.js',
+    '/lib/socket.io.js',
+    '/lib/JsBarcode.all.min.js'
 ];
 
 // ─── INSTALL: Pre-cache core assets ──────────────────────────
@@ -54,27 +61,31 @@ self.addEventListener('fetch', (event) => {
     const url = new URL(event.request.url);
     if (url.pathname.startsWith('/api/') || url.origin !== self.location.origin) return;
 
-    event.respondWith(
-        fetch(event.request, { cache: 'no-store' })
-            .then((response) => {
-                // Cache successful responses for static assets (offline fallback only)
-                if (response && response.status === 200) {
-                    const cloned = response.clone();
-                    caches.open(CACHE_NAME).then((cache) => cache.put(event.request, cloned));
-                }
-                return response;
-            })
-            .catch(() => {
-                // Offline fallback: serve from cache
-                return caches.match(event.request).then((cached) => {
-                    if (cached) return cached;
-                    // If not cached, return offline page for navigation
-                    if (event.request.mode === 'navigate') {
-                        return caches.match('/login.html');
-                    }
-                });
-            })
-    );
+    event.respondWith((async () => {
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timerId = controller ? setTimeout(() => controller.abort(), 6500) : null;
+        try {
+            const fetchOpts = { cache: 'no-store' };
+            if (controller) fetchOpts.signal = controller.signal;
+            const response = await fetch(event.request, fetchOpts);
+            if (timerId) clearTimeout(timerId);
+            // Cache successful responses for static assets (offline fallback only)
+            if (response && response.status === 200) {
+                const cloned = response.clone();
+                caches.open(CACHE_NAME).then((cache) => cache.put(event.request, cloned));
+            }
+            return response;
+        } catch (_) {
+            if (timerId) clearTimeout(timerId);
+            // Offline/timeout fallback: serve from cache (ignoring ?v= cache-buster query string)
+            const cached = await caches.match(event.request, { ignoreSearch: true });
+            if (cached) return cached;
+            if (event.request.mode === 'navigate') {
+                return caches.match('/login.html', { ignoreSearch: true });
+            }
+            return Response.error();
+        }
+    })());
 });
 
 // ═══ BACKGROUND SYNC: Offline Sales Queue ═══════════════════════════════════
